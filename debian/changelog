@@ -1,3 +1,35 @@
+tibackuplib (0.9.4) unstable; urgency=medium
+
+  * Backups now have a real outcome: tiBackupJob::runBackup() returns Success,
+    Warning or Failed. A job is Failed as soon as one folder or guest is not
+    completely backed up (this includes rsync exit code 23). It used to count as
+    finished no matter what rsync or PBS reported.
+  * Notification mails carry [OK], [WARNING] or [FAILED] in the subject, are sent
+    AFTER unmounting and say whether the drive can really be detached. A drive that
+    cannot be mounted or unlocked is reported by mail as well (a detached one is
+    not). Several recipients, separated by comma or semicolon, are addressed one by
+    one.
+  * PBS: a failed download is no longer reported as "PBS-Backup is okay"; the guest
+    configuration is picked by name, so guests with firewall rules get an archive
+    with qemu-server.conf instead of fw.conf, and the rules are included; container
+    backups in "data"/"metadata" change detection mode (.mpxar/.ppxar) no longer
+    crash the daemon; restored files and incomplete archives are always cleaned up.
+  * Security: host, user, key file and folder paths can no longer be passed off as
+    options to ssh, ssh-keyscan and rsync, which allowed running commands as root.
+    New: SSHServer::isValid(), tiBackupJob::isValid().
+  * Security: pbsClient sends nothing to a PBS whose certificate does not match the
+    pinned fingerprint, not even during "Test connection", and checks certificates
+    signed by a public CA too. sshClient::test() logs in only if the host key matches
+    the pinned one.
+  * Security: with STARTTLS selected, mails are not sent if the server does not offer
+    it. Before, the SMTP password went out in clear text in that case.
+  * A mail server that does not answer no longer blocks a job forever.
+  * Commands that hit their timeout return 124 instead of 0 (success).
+  * The mode of an existing log directory outside the default location is no longer
+    changed to 0700 (selecting e.g. /var/log locked out all other services).
+
+ -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 22:00:00 +0100
+
 tibackuplib (0.9.3) unstable; urgency=low
 
   * Version bump in lockstep with tibackup 0.9.3 (web UI split off into an

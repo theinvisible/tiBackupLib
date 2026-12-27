@@ -8,6 +8,7 @@
 #include "ticonf.h"
 
 class tiConfBackupJobs;
+enum class tiBackupResult;   // obj/tibackupjob.h (which includes this header)
 
 class backupManager : public QObject
 {
@@ -19,7 +20,8 @@ public:
         running,
         failed,
         finished,
-        standby
+        standby,
+        warning     // finished, but needs attention
     };
 
     bool startBackup(const QString &name);
@@ -28,6 +30,7 @@ public:
 
 public slots:
     void onBackupFinished(const QString &name, bool ok);
+    void onBackupResult(const QString &name, tiBackupResult result);
 
 signals:
     // Emitted whenever a job's live status changes (used by the web layer to push

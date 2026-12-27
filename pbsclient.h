@@ -23,9 +23,9 @@ private:
 
     // TLS certificate pinning. The PBS REST endpoint uses a self-signed cert, so
     // instead of blindly ignoring SSL errors we verify the presented leaf-cert
-    // fingerprint against the expected one. captureMode accepts an unverified
-    // cert once (explicit admin "Test connection") and records its fingerprint so
-    // the admin can pin it; lastPeerFingerprint holds the most recently seen fp.
+    // fingerprint against the expected one. lastPeerFingerprint holds the most recently
+    // seen one, so the admin can compare and pin it. captureMode only marks an explicit
+    // "Test connection", where a mismatch is an answer and not worth a log entry.
     QString expectedFingerprint;
     QString lastPeerFingerprint;
     bool captureMode = false;
@@ -35,6 +35,9 @@ private:
     explicit pbsClient(QObject *parent = nullptr);
 
     QNetworkRequest getNRAuth(const QString &url);
+
+    // Record the peer's fingerprint; true only if it matches the pinned one.
+    bool checkPeer(QNetworkReply *reply);
 
 public:
     static pbsClient* instance()
@@ -58,8 +61,9 @@ public:
     // Pin the expected leaf-cert fingerprint (SHA-256, colon-hex, any case) before
     // issuing requests. When empty, verification fails closed (secure default).
     void setExpectedFingerprint(const QString &fp);
-    // Trust-on-first-use probe: accept an unverified cert once and record its
-    // fingerprint (retrievable via capturedFingerprint()). For "Test connection".
+    // For "Test connection": find out which fingerprint the server presents (see
+    // capturedFingerprint()). Does NOT accept an unconfirmed certificate; auth() then
+    // fails without having sent anything.
     void setCaptureMode(bool on);
     QString capturedFingerprint() const;
 

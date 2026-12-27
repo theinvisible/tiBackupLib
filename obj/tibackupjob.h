@@ -47,6 +47,15 @@ enum class tiBackupEncLUKS {
     GENUSBDEV
 };
 
+// Outcome of a run, ordered by severity.
+enum class tiBackupResult {
+    Success,
+    Warning,    // all data is backed up, but something else needs attention: a script
+                // failed, the drive could not be unmounted, files vanished during the
+                // run, a guest has no backups, the mail could not be sent
+    Failed      // the backup did not run or is incomplete
+};
+
 class tiBackupJobLog
 {
 public:
@@ -116,12 +125,22 @@ public:
     bool ssh;
     QList<tiBackupJobSSHTarget> ssh_targets;
 
-    // Return true when the backup ran; false on a hard abort (partition-uuid
-    // unset, disk not attached, or the target could not be mounted). Per-item
-    // rsync/PBS/SSH errors are logged but do NOT flip the result to false.
+    // Run the backup and report how it went.
+    tiBackupResult runBackup();
+    tiBackupResult runBackup(DeviceDiskPartition *part);
+
+    // Same, false only for tiBackupResult::Failed.
     bool startBackup();
     void startBackupThread(backupManager *manager);
     bool startBackup(DeviceDiskPartition *part);
+
+    // Folder checks, applied when a job is saved and again when it runs. rsync must not
+    // mistake a path for an option or for a remote "host:path", so local paths have to
+    // be absolute; a destination may start with %MNTBACKUPDIR% instead.
+    static bool isValidSource(const QString &path);
+    static bool isValidRemoteSource(const QString &path);
+    static bool isValidDestination(const QString &path);
+    bool isValid(QString *error = nullptr) const;
 };
 
 QDataStream &operator<<(QDataStream &ds, const tiBackupJob &obj);

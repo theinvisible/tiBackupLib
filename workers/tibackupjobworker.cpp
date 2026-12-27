@@ -42,6 +42,7 @@ void tiBackupJobWorker::process()
     // Work is here
     if(jobname.isEmpty())
     {
+        emit finishedWithResult(tiBackupResult::Failed);
         emit finished(false);
         return;
     }
@@ -56,11 +57,13 @@ void tiBackupJobWorker::process()
         // starting; abort cleanly instead of dereferencing a null pointer.
         qWarning() << "tiBackupJobWorker::process() -> job" << jobname
                    << "no longer exists, aborting";
+        emit finishedWithResult(tiBackupResult::Failed);
         emit finished(false);
         return;
     }
 
-    const bool ok = job->startBackup();
+    const tiBackupResult result = job->runBackup();
 
-    emit finished(ok);
+    emit finishedWithResult(result);
+    emit finished(result != tiBackupResult::Failed);
 }

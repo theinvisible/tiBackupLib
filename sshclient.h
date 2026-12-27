@@ -43,13 +43,28 @@ public:
     // ssh argv (options only, no program/host) for direct argv-form ssh calls.
     static QStringList sshArgv(const SSHServer &srv, const QString &knownHostsPath);
     // Transport command string for rsync's -e / RSYNC_RSH (e.g. "ssh -p 22 -o ...").
-    // knownHostsPath must be free of spaces (rsync -e splits on whitespace).
+    // Arguments are quoted for rsync, which splits this string itself (no shell).
     static QString rshCommand(const SSHServer &srv, const QString &knownHostsPath);
 
     // Capture the remote host key (ssh-keyscan) + a display fingerprint (ssh-keygen).
     static bool scanHostKey(const QString &host, uint port, QString *hostkey, QString *fingerprint);
 
-    // Test connectivity + public-key auth; also (re)captures the host key.
+    // Display fingerprint(s) (SHA256) of known_hosts lines.
+    static QString keyFingerprint(const QString &hostkey);
+
+    // True if every key type present on both sides carries the same key, and there is
+    // at least one such type. (ssh-keyscan may return more or fewer types than last time.)
+    static bool hostKeysMatch(const QString &pinned, const QString &scanned);
+
+    // True if the string consists of plain known_hosts lines only.
+    static bool validHostKey(const QString &hostkey);
+
+    // "user@host:path" for rsync; brackets an IPv6 address.
+    static QString rsyncRemote(const SSHServer &srv, const QString &path);
+
+    // Test connectivity + public-key auth, only against a host that presents the pinned
+    // srv.hostkey. If none is pinned or it differs, ok is false and hostkey/fingerprint
+    // hold what the host presents, for the admin to compare and confirm first.
     static TestResult test(const SSHServer &srv);
 
     // List directories/files at a remote path (uses the server's pinned host key).

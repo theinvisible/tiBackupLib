@@ -162,12 +162,18 @@ void tiConfMain::initMainConf()
     // not constructed yet at this point in the ctor; fall back to the default.
     QSettings confLogs(tibackup_config::mainConfigFile(), QSettings::IniFormat);
     const QString logs_base = confLogs.value("paths/logs", tibackup_config::logsDir()).toString();
-    QDir().mkpath(logs_base);
-    QDir().mkpath(QString("%1/%2").arg(logs_base, tibackup_config::backup_detail_folder));
-    // Detail/rsync logs can contain script bodies and source paths, so keep the
-    // log dir root-only (files themselves are created 0600 under the daemon umask).
-    QFile::setPermissions(logs_base,
-                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const QString detail_dir = QString("%1/%2").arg(logs_base, tibackup_config::backup_detail_folder);
+    const auto dirPrivate = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+    // Detail/rsync logs can contain script bodies and source paths, so keep the log
+    // dirs root-only (files themselves are created 0600 under the daemon umask). But
+    // paths/logs may point at a directory that is not ours, e.g. /var/log: never
+    // change the mode of one that already existed, unless it is our own default.
+    const bool logs_ours = !QFileInfo::exists(logs_base) ||
+        QDir::cleanPath(logs_base) == QDir::cleanPath(tibackup_config::logsDir());
+    QDir().mkpath(detail_dir);   // creates logs_base as well
+    if(logs_ours)
+        QFile::setPermissions(logs_base, dirPrivate);
+    QFile::setPermissions(detail_dir, dirPrivate);
 
     // The config tree stores the web admin password hash plus the PBS/SMTP
     // credentials, so confine it to root (0700 dir / 0600 file). Done on every

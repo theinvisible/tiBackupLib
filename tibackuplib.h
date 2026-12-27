@@ -65,6 +65,8 @@ public:
     QString runCommandwithOutput(const QString &cmd, int timeout = 50000);
     // When output != nullptr, the process' merged stdout+stderr is captured into
     // *output (so callers like the rsync backup can log the actual error text).
+    // All variants return 124 when the command had to be killed after `timeout` ms and
+    // 127 when it could not be started, so neither can be mistaken for success.
     int runCommandwithReturnCode(const QString &cmd, int timeout = 50000, QString *output = nullptr);
     // argv form: the program and each argument are passed separately so no shell
     // is involved and arguments can never be misparsed/injected (no quoting, no

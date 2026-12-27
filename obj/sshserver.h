@@ -27,6 +27,13 @@ public:
     QString hostkey;
 
     void genNewUuid();
+
+    // Check the fields that end up on ssh/rsync/ssh-keyscan command lines. Those
+    // tools would take a host or user name starting with "-" for an option (such as
+    // -oProxyCommand=..., i.e. running a command as root). Checked when a server is
+    // saved and again before it is used, since a config file may predate the check.
+    // On false, *error (if given) says what is wrong.
+    bool isValid(QString *error = nullptr) const;
 };
 
 QDataStream &operator<<(QDataStream &ds, const SSHServer &obj);

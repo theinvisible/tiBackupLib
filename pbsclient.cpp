@@ -18,37 +18,41 @@ pbsClient::pbsClient(QObject *parent) : QObject(parent)
     // indefinitely (the REST calls wait on a nested QEventLoop with no timeout
     // of their own). Available since Qt 5.15.
     nam->setTransferTimeout(20000);
+    // PBS uses a self-signed certificate, so the pinned SHA-256 fingerprint of the
+    // leaf certificate is the trust anchor, not the CA chain. A certificate that does
+    // not match is NEVER accepted, not even in capture mode: the first request of every
+    // session carries the password. Its fingerprint is only remembered so that the
+    // admin can compare and pin it.
     connect(nam, &QNetworkAccessManager::sslErrors, this,
             [this](QNetworkReply *reply, const QList<QSslError> &errors) {
-        // Verify the presented leaf certificate against the pinned fingerprint
-        // instead of accepting anything. PBS uses a self-signed cert, so we can't
-        // rely on the CA chain; the SHA-256 fingerprint is the trust anchor.
-        const QSslCertificate cert = reply->sslConfiguration().peerCertificate();
-        if(cert.isNull())
-            return;   // no cert to verify -> leave the error standing (fail closed)
-
-        lastPeerFingerprint = fingerprintOf(cert);
-
-        if(!expectedFingerprint.isEmpty() &&
-           fingerprintMatches(lastPeerFingerprint, expectedFingerprint))
-        {
-            reply->ignoreSslErrors(errors);   // pinned cert matches -> accept
-            return;
-        }
-
-        if(captureMode)
-        {
-            reply->ignoreSslErrors(errors);   // explicit admin probe (trust on first use)
-            return;
-        }
-
-        // Otherwise leave the SSL error standing: the request fails rather than
-        // trusting an unpinned/mismatched certificate.
-        qWarning() << "pbsClient: TLS fingerprint mismatch or no pin; rejecting connection to" << host;
+        if(checkPeer(reply))
+            reply->ignoreSslErrors(errors);
+        // Otherwise leave the error standing: the handshake fails before any data is sent.
+    });
+    // A certificate that a CA vouches for raises no sslErrors, so check here as well.
+    // encrypted() is emitted before any request data is transmitted.
+    connect(nam, &QNetworkAccessManager::encrypted, this, [this](QNetworkReply *reply) {
+        if(!checkPeer(reply))
+            reply->abort();
     });
     host = "";
     ticket = "";
     CSRF = "";
+}
+
+bool pbsClient::checkPeer(QNetworkReply *reply)
+{
+    const QSslCertificate cert = reply->sslConfiguration().peerCertificate();
+    if(cert.isNull())
+        return false;
+
+    lastPeerFingerprint = fingerprintOf(cert);
+    if(!expectedFingerprint.isEmpty() && fingerprintMatches(lastPeerFingerprint, expectedFingerprint))
+        return true;
+
+    if(!captureMode)
+        qWarning() << "pbsClient: TLS fingerprint mismatch or no pin; rejecting connection to" << host;
+    return false;
 }
 
 void pbsClient::setExpectedFingerprint(const QString &fp)

@@ -26,6 +26,8 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 
 #include <QObject>
 
+#include "obj/tibackupjob.h"
+
 class tiBackupJobWorker : public QObject
 {
     Q_OBJECT
@@ -34,10 +36,11 @@ public:
     void setJobName(const QString &name);
 
 signals:
-    // ok == false means the backup could not run (hard abort: partition-uuid
-    // unset, disk not attached, mount failed, or the job no longer exists).
+    // ok == false means the backup did not run or is incomplete.
     void finished(bool ok);
     void error(QString err);
+    // Emitted right before finished(), with the full outcome.
+    void finishedWithResult(tiBackupResult result);
 
 public slots:
     void process();

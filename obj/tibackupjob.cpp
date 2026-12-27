@@ -35,7 +35,11 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <QTemporaryFile>
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
+#include <QScopeGuard>
 #include <QThread>
+
+#include <algorithm>
+#include <memory>
 
 #include "tibackupmailer.h"
 
@@ -47,26 +51,696 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "config.h"
 #include "workers/tibackupjobworker.h"
 
+namespace {
+
+// Everything the steps of one run share.
+struct BackupRun
+{
+    explicit BackupRun(QTextStream &detailLog) : log(detailLog) {}
+
+    QTextStream      &log;
+    tiBackupResult    result = tiBackupResult::Success;
+    QStringList       messages;       // general messages for the notification mail
+    QStringList       pbsMessages;
+    QList<tiBackupJobLog>    rsyncLogs;
+    QList<tiBackupJobPBSLog> pbsLogs;
+
+    // The result only ever gets worse.
+    void raise(tiBackupResult r) { if(r > result) result = r; }
+
+    void note(const QString &msg)
+    {
+        log << msg << "\n";
+        log.flush();
+    }
+    void problem(tiBackupResult r, const QString &msg)
+    {
+        raise(r);
+        messages.append(msg);
+        note(msg);
+    }
+    void pbsProblem(tiBackupResult r, const QString &msg)
+    {
+        raise(r);
+        pbsMessages.append(msg);
+        note(msg);
+    }
+};
+
+QString resultTag(tiBackupResult r)
+{
+    switch(r)
+    {
+    case tiBackupResult::Success: return QStringLiteral("OK");
+    case tiBackupResult::Warning: return QStringLiteral("WARNING");
+    case tiBackupResult::Failed:  break;
+    }
+    return QStringLiteral("FAILED");
+}
+
+bool hasControlChars(const QString &s)
+{
+    return std::any_of(s.cbegin(), s.cend(), [](QChar c) { return c.category() == QChar::Other_Control; });
+}
+
+// Names that come from a PBS server and become file names below the target directory.
+bool safeFileName(const QString &s)
+{
+    static const QRegularExpression re(QStringLiteral("\\A[A-Za-z0-9_][A-Za-z0-9._-]*\\z"));
+    return re.match(s).hasMatch();
+}
+
+// Run a pre/post-backup script. The script must live INSIDE the configured scripts
+// directory (a job may not run an arbitrary file), and it runs UNPRIVILEGED as
+// scriptUser - root only via explicit sudo inside the script.
+void runUserScript(BackupRun &run, const QString &script, const QString &when,
+                   const QString &scriptUser, const QString &deviceMountDir)
+{
+    if(script.isEmpty())
+        return;
+
+    const QString scriptPath = TiBackupLib::confineToScriptsDir(script);
+    if(scriptPath.isEmpty())
+    {
+        run.problem(tiBackupResult::Warning,
+                    QString("Script %1 Backup <%2> is outside the scripts directory or missing, skipping").arg(when, script));
+        return;
+    }
+
+    run.note(QString("Script <%1> will be taken as template").arg(scriptPath));
+
+    QFile file(scriptPath);
+    if(!file.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        run.problem(tiBackupResult::Warning,
+                    QString("Script %1 Backup <%2> could not be read: %3").arg(when, scriptPath, file.errorString()));
+        return;
+    }
+    const QString source = TiBackupLib::convertGeneric2Path(QString::fromUtf8(file.readAll()), deviceMountDir);
+    file.close();
+
+    // Materialise the computed script in a private temp file (QTemporaryFile: atomic
+    // O_EXCL, random name, 0600 - defeats the predictable-name symlink race the old
+    // fixed /tmp path had). Stage it in a nested scope so the QTemporaryFile is
+    // DESTROYED (its write fd fully closed) before we exec it: execve() returns ETXTBSY
+    // while any write fd to the target is still open, and QTemporaryFile keeps its
+    // handle for the object's lifetime (close() is not enough). setAutoRemove(false)
+    // keeps the file on disk after the scope.
+    QString tmpfilename;
+    {
+        QTemporaryFile tmpScript(QDir::tempPath() + "/tibackup-XXXXXX.sh");
+        tmpScript.setAutoRemove(false);
+        if(tmpScript.open())
+        {
+            tmpfilename = tmpScript.fileName();
+            tmpScript.write(source.toUtf8());
+            tmpScript.flush();
+            tmpScript.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+    }
+    if(tmpfilename.isEmpty())
+    {
+        run.problem(tiBackupResult::Warning, QString("Script %1 Backup could not be staged.").arg(when));
+        return;
+    }
+
+    run.note(QString("Computed Script <%1> will be executed %2 backup as user '%3':").arg(tmpfilename, when, scriptUser));
+    run.note(QStringLiteral("------------------------------"));
+    run.note(source);
+    run.note(QStringLiteral("------------------------------"));
+
+    TiBackupLib lib;
+    const int rc = lib.runScriptAsUser(tmpfilename, scriptUser, -1);
+    QFile::remove(tmpfilename);
+
+    if(rc == -1)
+        run.problem(tiBackupResult::Warning,
+                    QString("Script %1 Backup NOT run: run-user '%2' not found (refusing to run as root).").arg(when, scriptUser));
+    else if(rc != 0)
+        run.problem(tiBackupResult::Warning,
+                    QString("Script %1 Backup was not executed properly (exit code %2).").arg(when).arg(rc));
+    else
+        run.problem(tiBackupResult::Success, QString("Script %1 Backup was executed properly.").arg(when));
+}
+
+// One rsync source -> destination leg. `transport` is empty for local sources.
+void runRsync(BackupRun &run, const tiBackupJob &job, const QString &label, const QString &src,
+              const QString &dest, const QStringList &transport)
+{
+    tiConfMain main_settings;
+    TiBackupLib lib;
+
+    tiBackupJobLog log;
+    log.source = src;
+    log.destination = dest;
+
+    // Arguments go to rsync as a list, so there is no shell and no word splitting. That
+    // alone does not stop a value from being read as an OPTION: hence the "--" below
+    // and the path checks in the caller.
+    QStringList args;
+    args << "-a";
+
+    // FAT/exFAT can't store Unix permissions/owner/group, so a plain "rsync -a"
+    // exits 23 ("some files/attrs were not transferred") even though the file
+    // data copied fine. Detect such destinations and drop the unsupported
+    // attribute-preservation flags (--modify-window=1 absorbs FAT's 2s time
+    // granularity so unchanged files aren't re-copied every run). Create the directory
+    // first: the file system of a path that does not exist cannot be determined.
+    QDir().mkpath(dest);
+    const QByteArray fsType = QStorageInfo(dest).fileSystemType().toLower();
+    if(fsType == "vfat" || fsType == "msdos" || fsType == "fat" || fsType == "exfat")
+    {
+        args << "--no-perms" << "--no-owner" << "--no-group" << "--modify-window=1";
+        run.note(QString("Destination filesystem '%1' has no POSIX attributes; "
+                         "using FAT/exFAT-safe rsync options").arg(QString::fromUtf8(fsType)));
+    }
+
+    if(job.delete_add_file_on_dest)
+        args << "--delete";
+    if(job.compare_via_checksum)
+        args << "--checksum";
+    args << transport;
+
+    if(job.save_log)
+    {
+        run.note(QStringLiteral("Feature: Rsync Log will be archived"));
+        const QString logdir = QString("%1/%2").arg(main_settings.getValue("paths/logs").toString(), job.name);
+        QDir().mkpath(logdir);
+        log.rsync_path = QString("%1/%2_%3.log").arg(logdir,
+            QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss"), QString::number(run.rsyncLogs.size()));
+        args << QString("--log-file=%1").arg(log.rsync_path);
+    }
+
+    run.note(QString("%1: Backup %2 to %3").arg(label, src, dest));
+
+    args << "--" << src << dest;
+
+    QString output;
+    log.ret_code = lib.runCommandwithReturnCode(QStringLiteral("rsync"), args, -1, &output);
+    output = output.trimmed();
+    if(log.ret_code == 0)
+    {
+        run.note(label + " successful.");
+        if(!output.isEmpty())
+            run.note(output);
+    }
+    else
+    {
+        // 24: files vanished while rsync was running. Normal on a live system.
+        run.raise(log.ret_code == 24 ? tiBackupResult::Warning : tiBackupResult::Failed);
+        run.note(QString("%1 failed (rsync exit code %2):").arg(label).arg(log.ret_code));
+        run.note(output.isEmpty() ? QStringLiteral("(rsync produced no output)") : output);
+    }
+    run.rsyncLogs << log;
+}
+
+// Restore one PBS group (vm/<id> or ct/<id>) and pack it as a vzdump archive below
+// destRoot. Whatever happens ends up in the returned log and in run.result.
+tiBackupJobPBSLog backupPbsGroup(BackupRun &run, pbsClient &client, const PBServer &pb, const QString &storage,
+                                 const QString &group, const QString &destRoot)
+{
+    tiBackupJobPBSLog log;
+    log.vmid = group;
+    log.ret_code = 0;
+
+    TiBackupLib lib;
+    const auto fail = [&](const QString &msg) {
+        if(!log.errmsg.isEmpty())
+            log.errmsg.append(", ");
+        log.errmsg.append(msg);
+        log.ret_code = 1;
+        run.raise(tiBackupResult::Failed);
+        run.note(msg);
+    };
+
+    const QStringList id = group.split("/");
+    if(id.size() != 2 || !safeFileName(id[1]))
+    {
+        fail(QString("Malformed PBS backup id: %1").arg(group));
+        return log;
+    }
+    const QString vmType = id[0];
+    const QString vmID = id[1];
+    // Only vm/ct are packaged below; skip anything else (e.g. host/) instead of
+    // downloading files that would never be assembled.
+    if(vmType != "vm" && vmType != "ct")
+    {
+        run.pbsProblem(tiBackupResult::Warning,
+                       QString("Skipping unsupported PBS backup type '%1' for id %2").arg(vmType, group));
+        log.msg = QStringLiteral("skipped, unsupported type");
+        return log;
+    }
+    const bool isVm = vmType == "vm";
+
+    const QString base = QString("%1/%2").arg(destRoot, vmID);
+    run.note(QString("PBS Backup: Start backup for id %1 to path %2").arg(group, base));
+    if(!QDir().mkpath(base))
+    {
+        fail(QString("Could not create %1").arg(base));
+        return log;
+    }
+
+    // Do additional auth to avoid pbs ticket timeouts
+    client.auth(pb.host, pb.port, pb.username, pb.password);
+    const pbsClient::HttpResponse ret = client.getDatastoreSnapshots(storage, vmID, vmType);
+    if(ret.status != HttpStatus::Code::OK)
+    {
+        fail(QString("PBS datastore listing for %1 not successful").arg(group));
+        return log;
+    }
+
+    const QJsonArray snapshots = ret.data.object()["data"].toArray();
+    if(snapshots.isEmpty())
+    {
+        run.pbsProblem(tiBackupResult::Warning, QString("VM-ID %1 has no backups, skipping").arg(group));
+        log.msg = QStringLiteral("no backups on the server");
+        return log;
+    }
+
+    // Get last backup
+    QJsonObject snap;
+    for(const QJsonValue &v : snapshots)
+        if(snap.isEmpty() || v.toObject()["backup-time"].toInteger() > snap["backup-time"].toInteger())
+            snap = v.toObject();
+
+    const QDateTime dt = QDateTime::fromSecsSinceEpoch(snap["backup-time"].toInteger()).toUTC();
+    const QString snapshot = QString("%1/%2").arg(group, dt.toString(Qt::ISODate));
+    run.note(QString("Newest backup for %1 is from %2").arg(group, dt.toString(Qt::ISODate)));
+
+    // Work out what to restore. The guest configuration is picked by its exact name:
+    // guests with firewall rules have a second one, fw.conf.
+    const QString mainConf = isVm ? QStringLiteral("qemu-server.conf") : QStringLiteral("pct.conf");
+    bool haveConf = false, haveFirewall = false;
+    QStringList images;
+    const QJsonArray files = snap["files"].toArray();
+    for(const QJsonValue &v : files)
+    {
+        const QString filename = v.toObject()["filename"].toString();
+        // These names come from the server and become paths that we write to as root.
+        if(!safeFileName(filename))
+        {
+            fail(QString("PBS returned an invalid file name for %1").arg(group));
+            return log;
+        }
+        QString archive = filename.left(filename.lastIndexOf('.'));   // strip .blob/.didx/.fidx
+        // Backups in "data" or "metadata" change detection mode split X.pxar into
+        // X.mpxar (metadata) and X.ppxar (payload). The client restores both as X.pxar.
+        if(archive.endsWith(".mpxar") || archive.endsWith(".ppxar"))
+            archive = archive.chopped(6) + ".pxar";
+
+        if(archive == mainConf)
+            haveConf = true;
+        else if(archive == "fw.conf")
+            haveFirewall = true;
+        else if(archive.endsWith(isVm ? ".img" : ".pxar"))
+        {
+            if(!images.contains(archive))
+                images << archive;
+        }
+        else
+            run.note(QString("File %1 not needed, skipping").arg(filename));
+    }
+    if(!haveConf || images.isEmpty())
+    {
+        fail(QString("The backup of %1 contains no %2").arg(group, haveConf ? QStringLiteral("disk image") : mainConf));
+        return log;
+    }
+
+    // Create process environment for proxmox-backup-client
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("PBS_REPOSITORY", QString("%1@%2:%3").arg(pb.username, pb.host, storage));
+    env.insert("PBS_PASSWORD", pb.password);
+    env.insert("PBS_FINGERPRINT", pb.fingerprint);
+    env.insert("PROXMOX_OUTPUT_FORMAT", "json");
+    if(!pb.keypass.isEmpty())
+        env.insert("PBS_ENCRYPTION_PASSWORD", pb.keypass);
+
+    if(!pb.keyfile.isEmpty() && !QFile::exists(pb.keyfile))
+    {
+        fail(QString("Encryption file %1 not found!").arg(pb.keyfile));
+        return log;
+    }
+
+    const auto removePath = [&run](const QString &path) {
+        const QFileInfo fi(path);
+        if(!fi.exists() && !fi.isSymLink())
+            return;
+        run.note(QString("Cleanup, remove %1").arg(path));
+        if(fi.isDir() && !fi.isSymLink())
+            QDir(path).removeRecursively();
+        else
+            QFile::remove(path);
+    };
+
+    // The restored files are only an intermediate step and as large as the guest
+    // itself: remove them on every way out, not just after success.
+    const QString confPath = QString("%1/%2").arg(base, mainConf);
+    const QString fwPath   = QString("%1/%2").arg(base, isVm ? "qemu-server.fw" : "pct.fw");   // vzdump's names
+    const auto cleanup = qScopeGuard([&] {
+        removePath(confPath);
+        removePath(fwPath);
+        for(const QString &image : images)
+            removePath(QString("%1/%2").arg(base, image));
+    });
+
+    const auto restore = [&](const QString &archive, const QString &target) {
+        // proxmox-backup-client cannot overwrite files
+        removePath(target);
+        QStringList args = QStringList() << "restore" << snapshot << archive << target;
+        if(!pb.keyfile.isEmpty())
+            args << "--keyfile" << pb.keyfile;
+        run.note(QString("Start PBS backup cmd: proxmox-backup-client %1").arg(args.join(" ")));
+
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start("proxmox-backup-client", args);
+        const bool ran = p.waitForStarted(-1) && p.waitForFinished(-1);
+        const QString out = ran ? QString::fromUtf8(p.readAll()).trimmed() : p.errorString();
+        if(ran && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0)
+        {
+            run.note(QString("Successful restore of %1 %2").arg(archive, out));
+            return true;
+        }
+        fail(QString("Restoring %1 from %2 failed: %3").arg(archive, snapshot, out));
+        return false;
+    };
+
+    bool restored = restore(mainConf, confPath);
+    if(restored && haveFirewall)
+        restored = restore(QStringLiteral("fw.conf"), fwPath);
+    for(const QString &image : images)
+        if(restored)
+            restored = restore(image, QString("%1/%2").arg(base, image));
+    if(!restored)
+        return log;
+
+    const QString outName = isVm
+        ? QString("vzdump-qemu-%1-%2.vma.zst").arg(vmID, dt.toString("yyyy_MM_dd-hh_mm_ss"))
+        : QString("vzdump-lxc-%1-%2.tar.zst").arg(vmID, dt.toString("yyyy_MM_dd-hh_mm_ss"));
+    const QString outPath = QString("%1/%2").arg(base, outName);
+
+    // Remove older archives BEFORE packing the new one. This is intentional: it saves
+    // the space of a second archive on the backup disk. The price is that a failure
+    // below leaves none for this guest, so it must be reported.
+    {
+        QDir d(base);
+        const QStringList old = d.entryList(QStringList() << (isVm ? "vzdump-qemu-*" : "vzdump-lxc-*"), QDir::Files);
+        for(const QString &f : old)
+            QFile::remove(d.filePath(f));
+    }
+
+    QString error;
+    if(isVm)
+    {
+        run.note(QStringLiteral("Start compressing VM"));
+
+        // Run "vma create /dev/stdout -c <conf> [-c <fw>] <dev=img>..." piped into
+        // "zstd -f -3 -T4 -o <out>" without bash, via QProcess chaining. Each image is
+        // one "devname=path" argv token, so paths with spaces/metacharacters stay intact.
+        QStringList vmaArgs = QStringList() << "create" << "/dev/stdout" << "-c" << confPath;
+        if(haveFirewall)
+            vmaArgs << "-c" << fwPath;
+        for(const QString &img : images)
+            vmaArgs << QString("%1=%2/%3").arg(img.section('.', 0, 0), base, img);
+        run.note(QString("Execute VMA-ZStd: vma %1 | zstd -f -3 -T4 -o %2").arg(vmaArgs.join(" "), outPath));
+
+        QProcess vma;
+        QProcess zstd;
+        vma.setStandardOutputProcess(&zstd);
+        vma.start(QStringLiteral("vma"), vmaArgs);
+        zstd.start(QStringLiteral("zstd"), QStringList() << "-f" << "-3" << "-T4" << "-o" << outPath);
+        const bool vmaUp  = vma.waitForStarted(-1);
+        const bool zstdUp = zstd.waitForStarted(-1);
+        // Without its counterpart either process could wait on the pipe forever.
+        if(!vmaUp)
+            zstd.kill();
+        if(!zstdUp)
+            vma.kill();
+        vma.waitForFinished(-1);
+        zstd.waitForFinished(-1);
+
+        const auto good = [](const QProcess &p, bool up) {
+            return up && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        };
+        if(!vmaUp || !zstdUp)
+            error = QString("could not start %1").arg(vmaUp ? "zstd" : "vma");
+        else if(!good(vma, vmaUp) || !good(zstd, zstdUp))
+            error = QString("vma exit %1, zstd exit %2: %3").arg(vma.exitCode()).arg(zstd.exitCode())
+                        .arg(QString::fromUtf8(vma.readAllStandardError() + zstd.readAllStandardError()).trimmed().right(500));
+    }
+    else
+    {
+        run.note(QStringLiteral("Start compressing CT"));
+
+        const QString imgDir = QString("%1/%2").arg(base, images[0]);
+        // The container's own files are not trustworthy: /etc or /etc/vzdump could be
+        // a symlink that would lead our writes out of the restored tree.
+        const QString vzdumpDir = imgDir + "/etc/vzdump";
+        if(QFileInfo(imgDir + "/etc").isSymLink() || QFileInfo(vzdumpDir).isSymLink())
+            error = QStringLiteral("/etc or /etc/vzdump in the container is a symlink");
+        else
+        {
+            const auto place = [](const QString &from, const QString &to) {
+                QFile::remove(to);
+                return QFile::copy(from, to);
+            };
+            if(!QDir().mkpath(vzdumpDir) || !place(confPath, vzdumpDir + "/pct.conf") ||
+               (haveFirewall && !place(fwPath, vzdumpDir + "/pct.fw")))
+                error = QStringLiteral("could not add the container configuration");
+        }
+
+        const QString tarPath = base + "/ct.tar";
+        QString out;
+        if(error.isEmpty() &&
+           lib.runCommandwithReturnCode(QStringLiteral("tar"),
+               QStringList() << "-C" << imgDir << "-cf" << tarPath << ".", -1, &out) != 0)
+            error = QString("tar: %1").arg(out.trimmed().right(500));
+        if(error.isEmpty() &&
+           lib.runCommandwithReturnCode(QStringLiteral("zstd"),
+               QStringList() << "-f" << "-3" << "-T4" << "--rm" << tarPath << "-o" << outPath, -1, &out) != 0)
+            error = QString("zstd: %1").arg(out.trimmed().right(500));
+        QFile::remove(tarPath);
+    }
+
+    const qint64 size = QFileInfo(outPath).size();
+    if(error.isEmpty() && size <= 1000)
+        error = QStringLiteral("the archive is empty");
+    if(!error.isEmpty())
+    {
+        // Do not leave something behind that looks like a usable backup.
+        QFile::remove(outPath);
+        fail(QString("Compression or packaging failed for %1 (%2)").arg(outName, error));
+        return log;
+    }
+
+    log.msg = QString("Successful backup, files: %1, archive: %2 (Size: %3GB)")
+                  .arg(images.join(" "), outName, QString::number(size / 1024.0 / 1024.0 / 1024.0, 'f', 2));
+    run.note(log.msg);
+    return log;
+}
+
+// Do PBS backup if enabled
+void runPbs(BackupRun &run, const tiBackupJob &job, const QString &deviceMountDir)
+{
+    // Check if /dev/stdout is a symlink, needed for PBS Backups
+    if(!QFileInfo("/dev/stdout").isSymLink())
+    {
+        run.pbsProblem(tiBackupResult::Failed,
+                       "File /dev/stdout is not a symlink, system integrity error! Cannot start PBS backup!");
+        return;
+    }
+    if(!tiBackupJob::isValidDestination(job.pbs_dest_folder))
+    {
+        run.pbsProblem(tiBackupResult::Failed, QString("Invalid PBS destination folder <%1>").arg(job.pbs_dest_folder));
+        return;
+    }
+
+    // A copy, not a reference into the shared singleton: it is used across a long PBS
+    // restore while the main (web) thread may re-read the config.
+    const std::optional<PBServer> pb = tiConfPBServers::instance()->getItemByUuid(job.pbs_server_uuid);
+    if(!pb)
+    {
+        run.pbsProblem(tiBackupResult::Failed, QString("PBS %1 not found in config").arg(job.pbs_server_uuid));
+        return;
+    }
+    if(pb->fingerprint.isEmpty())
+    {
+        run.pbsProblem(tiBackupResult::Failed,
+                       QString("PBS %1 (%2) has no pinned TLS fingerprint; run 'Test connection' and save it first").arg(pb->name, pb->host));
+        return;
+    }
+
+    const std::unique_ptr<pbsClient> client(pbsClient::instanceUnique());
+    client->setExpectedFingerprint(pb->fingerprint);
+    if(client->auth(pb->host, pb->port, pb->username, pb->password) != HttpStatus::Code::OK)
+    {
+        const QString seen = client->capturedFingerprint();
+        run.pbsProblem(tiBackupResult::Failed,
+            !seen.isEmpty() && !pbsClient::fingerprintMatches(seen, pb->fingerprint)
+                ? QString("PBS %1 (%2) presents a different TLS certificate than the pinned one (now %3)").arg(pb->name, pb->host, seen)
+                : QString("PBS %1 (%2) auth not successful").arg(pb->name, pb->host));
+        return;
+    }
+
+    const QString destRoot = TiBackupLib::convertGeneric2Path(job.pbs_dest_folder, deviceMountDir);
+    for(const QString &group : job.pbs_backup_ids)
+        run.pbsLogs << backupPbsGroup(run, *client, *pb, job.pbs_server_storage, group, destRoot);
+}
+
+// We notify the recipients now about the status. `headline` tells what happened and
+// whether the drive can be detached.
+void sendNotification(BackupRun &run, const tiBackupJob &job, const QString &headline)
+{
+    if(!job.notify)
+        return;
+    tiConfMain main_settings;
+
+    run.note(QString("We send notification now to %1").arg(job.notifyRecipients));
+
+    // The tag comes first so a failure is visible in the mailbox; the rest is unchanged
+    // for the sake of existing mail filters.
+    const QString subject = QString("[%1] Information for backupjob <%2>").arg(resultTag(run.result), job.name);
+
+    QString mailMsg = headline + "\n\nGenerated backup information: \n\n";
+    mailMsg.append(QString("  Result: %1\n").arg(resultTag(run.result)));
+    for(const auto &msg : run.messages)
+        mailMsg.append(QString("  %1\n").arg(msg));
+
+    if(job.pbs && (!run.pbsLogs.isEmpty() || !run.pbsMessages.isEmpty()))
+    {
+        const bool pbsok = run.pbsMessages.isEmpty() &&
+            std::all_of(run.pbsLogs.cbegin(), run.pbsLogs.cend(),
+                        [](const tiBackupJobPBSLog &l) { return l.errmsg.isEmpty(); });
+        mailMsg.append(pbsok ? QString("  PBS-Backup is okay.\n")
+                             : QString("  PBS-Backup problems occurred, see below.\n"));
+        for(const auto &msg : run.pbsMessages)
+            mailMsg.append(QString("  %1\n").arg(msg));
+
+        mailMsg.append(QString("\nPBS status information: \n\n"));
+        for(const auto &log : run.pbsLogs)
+            mailMsg.append(log.errmsg.isEmpty() ? QString("  %1 -> %2\n").arg(log.vmid, log.msg)
+                                                : QString("  %1 -> FAILED: %2\n").arg(log.vmid, log.errmsg));
+    }
+
+    // Rsync status
+    if(!run.rsyncLogs.isEmpty())
+        mailMsg.append(QString("\nRsync status information: \n\n"));
+    QStringList mailAttachments;
+    for(const auto &log : run.rsyncLogs)
+    {
+        mailMsg.append(QString("  %1 -> %2 :: %3\n").arg(log.source, log.destination, exitCodesRsync::getMsg(log.ret_code)));
+        // Attach the per-leg rsync logs (when the job keeps them). Attachment names
+        // are the real log file names; the mailer base64-encodes them.
+        if(!log.rsync_path.isEmpty() && QFile::exists(log.rsync_path))
+            mailAttachments << log.rsync_path;
+    }
+
+    // One transport for both notifications and the web "test mail": honours the
+    // configured port + security (none/STARTTLS/SSL). Password is stored base64. An
+    // empty sender falls back to the historical default inside the mailer.
+    tiBackupMailer::Params mp;
+    mp.server   = main_settings.getValue("smtp/server").toString();
+    mp.port     = main_settings.getValue("smtp/port").toInt();   // 0 -> mailer uses 25
+    mp.security = tiBackupMailer::securityFromString(main_settings.getValue("smtp/security").toString());
+    mp.auth     = main_settings.getValue("smtp/auth").toBool();
+    mp.username = main_settings.getValue("smtp/username").toString();
+    mp.password = QString::fromUtf8(QByteArray::fromBase64(main_settings.getValue("smtp/password").toString().toLatin1()));
+    mp.from     = main_settings.getValue("smtp/from").toString();
+
+    const tiBackupMailer::Result mres =
+        tiBackupMailer::send(mp, job.notifyRecipients, subject, mailMsg, mailAttachments);
+    if(mres.ok)
+    {
+        run.note(QString("Mail message was sent successfully to %1").arg(job.notifyRecipients));
+        return;
+    }
+    run.raise(tiBackupResult::Warning);
+    run.note(QString("Mail message was NOT sent. Error occurred: %1").arg(mres.message));
+    qWarning() << "Backupjob" << job.name << ": notification mail could not be sent:" << mres.message;
+}
+
+} // namespace
+
 tiBackupJob::tiBackupJob()
 {
 }
 
+bool tiBackupJob::isValidSource(const QString &path)
+{
+    return path.startsWith(QLatin1Char('/')) && !hasControlChars(path);
+}
+
+bool tiBackupJob::isValidRemoteSource(const QString &path)
+{
+    return !path.isEmpty() && !path.startsWith(QLatin1Char('-')) && !hasControlChars(path);
+}
+
+bool tiBackupJob::isValidDestination(const QString &path)
+{
+    QString rest = path;
+    if(rest.startsWith(tibackup_config::var_partbackup_dir))
+    {
+        rest.remove(0, tibackup_config::var_partbackup_dir.size());
+        if(rest.isEmpty())
+            return true;
+    }
+    return rest.startsWith(QLatin1Char('/')) && !hasControlChars(rest);
+}
+
+bool tiBackupJob::isValid(QString *error) const
+{
+    const auto fail = [error](const QString &msg) { if(error) *error = msg; return false; };
+
+    for(auto it = backupdirs.cbegin(); it != backupdirs.cend(); ++it)
+    {
+        if(!isValidSource(it.key()))
+            return fail(QStringLiteral("invalid source folder (absolute path required): %1").arg(it.key()));
+        if(!isValidDestination(it.value()))
+            return fail(QStringLiteral("invalid destination folder (absolute path required): %1").arg(it.value()));
+    }
+    if(ssh)
+        for(const tiBackupJobSSHTarget &t : ssh_targets)
+            for(auto it = t.backupdirs.cbegin(); it != t.backupdirs.cend(); ++it)
+            {
+                if(!isValidRemoteSource(it.key()))
+                    return fail(QStringLiteral("invalid SSH source folder: %1").arg(it.key()));
+                if(!isValidDestination(it.value()))
+                    return fail(QStringLiteral("invalid destination folder (absolute path required): %1").arg(it.value()));
+            }
+    if(pbs && !isValidDestination(pbs_dest_folder))
+        return fail(QStringLiteral("invalid PBS destination folder (absolute path required)"));
+    return true;
+}
+
 bool tiBackupJob::startBackup()
 {
+    return runBackup() != tiBackupResult::Failed;
+}
+
+bool tiBackupJob::startBackup(DeviceDiskPartition *part)
+{
+    return runBackup(part) != tiBackupResult::Failed;
+}
+
+tiBackupResult tiBackupJob::runBackup()
+{
+    // Neither case sends a mail: with rotating drives it is normal that a scheduled job
+    // finds its disk detached. The job still counts as failed.
     if(partition_uuid.isEmpty())
     {
-        qWarning() << QString("tiBackupJob::startBackup() -> Partition-UUID for Backupjob %1 is not set").arg(name);
-        return false;
+        qWarning() << QString("tiBackupJob::runBackup() -> Partition-UUID for Backupjob %1 is not set").arg(name);
+        return tiBackupResult::Failed;
     }
 
     DeviceDiskPartition part = TiBackupLib::getPartitionByUUID(partition_uuid);
     if(part.name.isEmpty())
     {
-        qWarning() << QString("tiBackupJob::startBackup() -> Disk for BackupJob %1 is not attached, aborting").arg(name);
-        return false;
+        qWarning() << QString("tiBackupJob::runBackup() -> Disk for BackupJob %1 is not attached, aborting").arg(name);
+        return tiBackupResult::Failed;
     }
 
-    return startBackup(&part);
+    return runBackup(&part);
 }
 
 void tiBackupJob::startBackupThread(backupManager *manager)
@@ -76,264 +750,96 @@ void tiBackupJob::startBackupThread(backupManager *manager)
     worker->setJobName(name);
     worker->moveToThread(thread);
     QObject::connect(thread, &QThread::started, worker, &tiBackupJobWorker::process);
+    // Carry the backup outcome to the manager so it can record it. manager lives on the
+    // main thread (context object) -> queued.
+    QObject::connect(worker, &tiBackupJobWorker::finishedWithResult, manager,
+                     [manager, name = name](tiBackupResult result) { manager->onBackupResult(name, result); });
     QObject::connect(worker, &tiBackupJobWorker::finished, thread, &QThread::quit);
     QObject::connect(worker, &tiBackupJobWorker::finished, worker, &QObject::deleteLater);
     QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
-    // Carry the backup outcome to the manager so it can record finished vs failed.
-    // manager lives on the main thread (context object) -> queued; bool is a
-    // built-in metatype, safe across the thread boundary.
-    QObject::connect(worker, &tiBackupJobWorker::finished, manager,
-                     [manager, name = name](bool ok) { manager->onBackupFinished(name, ok); });
     thread->start();
 }
 
-bool tiBackupJob::startBackup(DeviceDiskPartition *part)
+tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
 {
     TiBackupLib lib;
     tiConfMain main_settings;
-
-    QString deviceMountDir;
-    QStringList backupArg;   // rsync option flags, one element each (no shell)
 
     // Unprivileged user that pre/post scripts run as (root-only main.conf setting;
     // never web-settable). Falls back to the compiled-in default when unset.
     QString scriptUser = main_settings.getValue("scripts/run_user").toString();
     if(scriptUser.isEmpty())
         scriptUser = QString(tibackup_config::script_run_user);
-    QList<QString> bakMessages, pbsMessages;
-    QList<tiBackupJobLog> bakLogs;
-    QList<tiBackupJobPBSLog> bakPBSLogs;
 
-    QDateTime currentDate = QDateTime::currentDateTime();
+    const QDateTime currentDate = QDateTime::currentDateTime();
     QFile tibackupDetailLog(QString("%1/%2__%3.log").arg(main_settings.getLogsDetailDir(), currentDate.toString("yyyy-MM-dd_HH-mm"), name));
-    tibackupDetailLog.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Unbuffered);
+    if(!tibackupDetailLog.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Unbuffered))
+        qWarning() << "Backupjob" << name << ": cannot write" << tibackupDetailLog.fileName() << tibackupDetailLog.errorString();
 
     QTextStream detailLog(&tibackupDetailLog);
-    detailLog << QString("Starting backup for %1 at %2 on %3 (%4)").arg(name, currentDate.toString("yyyy-MM-dd_HH-mm"), device, partition_uuid) << "\n";
-    detailLog.flush();
+    BackupRun run(detailLog);
+    run.note(QString("Starting backup for %1 at %2 on %3 (%4)").arg(name, currentDate.toString("yyyy-MM-dd_HH-mm"), device, partition_uuid));
 
-    if(delete_add_file_on_dest == true)
+    if(delete_add_file_on_dest)
+        run.note(QStringLiteral("Feature: Additional files will be deleted"));
+    if(compare_via_checksum)
+        run.note(QStringLiteral("Feature: Checksum comparison enabled"));
+
+    const bool wasMounted = lib.isMounted(part);
+    if(!wasMounted)
+        lib.mountPartition(part, this);
+    // Ask the system instead of relying on mountPartition()'s return value: when another
+    // job mounts the same drive at the same moment, ours may fail although the drive is
+    // mounted. An empty directory must never get past this point, it would turn
+    // "%MNTBACKUPDIR%/x" into "/x" on the system disk.
+    const QString deviceMountDir = lib.getMountDir(part);
+    if(deviceMountDir.isEmpty())
     {
-        detailLog << "Feature: Additional files will be deleted" << "\n";
-        detailLog.flush();
-        backupArg << "--delete";
+        run.problem(tiBackupResult::Failed, QStringLiteral("Device could not be mounted or unlocked, aborting"));
+        qWarning() << "Backupjob" << name << ": device could not be mounted or unlocked";
+        sendNotification(run, *this, QString("Backupjob <%1> was NOT executed: drive %2 could not be mounted or unlocked.").arg(name, device));
+        return run.result;
     }
+    run.note(QString(wasMounted ? "Device is already mounted on %1" : "Device was not mounted, mounting on %1").arg(deviceMountDir));
 
-    if(compare_via_checksum == true)
-    {
-        detailLog << "Feature: Checksum comparison enabled" << "\n";
-        detailLog.flush();
-        backupArg << "--checksum";
-    }
-
-    if(lib.isMounted(part))
-    {
-        deviceMountDir = lib.getMountDir(part);
-        detailLog << "Device is already mounted on " << deviceMountDir << "\n";
-        detailLog.flush();
-    }
-    else
-    {
-        deviceMountDir = lib.mountPartition(part, this);
-        detailLog << "Device was not mounted, mounting on " << deviceMountDir << "\n";
-        detailLog.flush();
-
-        if(!lib.isMounted(part))
-        {
-            detailLog << "Device could not be mounted, aborting" << "\n";
-            detailLog.flush();
-            tibackupDetailLog.close();
-            return false;
-        }
-    }
-
-    // Execute external script before backup if set. The script must live INSIDE the
-    // configured scripts directory (a job may not run an arbitrary file), and it runs
-    // UNPRIVILEGED as scriptUser - root only via explicit sudo inside the script.
-    if(!scriptBeforeBackup.isEmpty())
-    {
-        const QString scriptPath = TiBackupLib::confineToScriptsDir(scriptBeforeBackup);
-        if(scriptPath.isEmpty())
-        {
-            QString msg = QString("Script before Backup <%1> is outside the scripts directory or missing, skipping").arg(scriptBeforeBackup);
-            bakMessages.append(msg);
-            detailLog << msg << "\n";
-            detailLog.flush();
-        }
-        else
-        {
-            detailLog << QString("Script <%1> will be taken as template").arg(scriptPath) << "\n";
-            detailLog.flush();
-
-            QFile script(scriptPath);
-            script.open(QIODevice::ReadOnly | QIODevice::Text);
-            QString scriptSource = QString(script.readAll());
-            script.close();
-
-            QString tmpSource = TiBackupLib::convertGeneric2Path(scriptSource, deviceMountDir);
-
-            // Materialise the computed script in a private temp file (QTemporaryFile:
-            // atomic O_EXCL, random name, 0600 - defeats the predictable-name symlink
-            // race the old fixed /tmp path had). Stage it in a nested scope so the
-            // QTemporaryFile is DESTROYED (its write fd fully closed) before we exec it:
-            // execve() returns ETXTBSY while any write fd to the target is still open,
-            // and QTemporaryFile keeps its handle for the object's lifetime (close() is
-            // not enough). setAutoRemove(false) keeps the file on disk after the scope.
-            QString tmpfilename;
-            {
-                QTemporaryFile tmpScript(QDir::tempPath() + "/tibackup-XXXXXX.sh");
-                tmpScript.setAutoRemove(false);
-                if(tmpScript.open())
-                {
-                    tmpfilename = tmpScript.fileName();
-                    tmpScript.write(tmpSource.toUtf8());
-                    tmpScript.flush();
-                    tmpScript.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-                }
-            }
-            if(tmpfilename.isEmpty())
-            {
-                QString msg("Script before Backup could not be staged.");
-                bakMessages.append(msg);
-                detailLog << msg << "\n";
-                detailLog.flush();
-            }
-            else
-            {
-                detailLog << QString("Computed Script <%1> will be executed before backup as user '%2':").arg(tmpfilename, scriptUser) << "\n";
-                detailLog << "------------------------------" << "\n";
-                detailLog << tmpSource << "\n";
-                detailLog << "------------------------------" << "\n";
-                detailLog.flush();
-
-                const int rc = lib.runScriptAsUser(tmpfilename, scriptUser, -1);
-                if(rc == -1)
-                {
-                    QString msg = QString("Script before Backup NOT run: run-user '%1' not found (refusing to run as root).").arg(scriptUser);
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                else if(rc != 0)
-                {
-                    QString msg("Script before Backup was not executed properly.");
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                else
-                {
-                    QString msg("Script before Backup was executed properly.");
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                detailLog.flush();
-                QFile::remove(tmpfilename);
-            }
-        }
-    }
+    runUserScript(run, scriptBeforeBackup, QStringLiteral("before"), scriptUser, deviceMountDir);
 
     // We get now the folders to backup
-    QString src, dest, logpath;
-    for(const auto &[srcKey, destVal] : backupdirs.asKeyValueRange())
+    for(auto it = backupdirs.cbegin(); it != backupdirs.cend(); ++it)
     {
-        tiBackupJobLog log;
-        src = log.source = srcKey;
-        dest = log.destination = TiBackupLib::convertGeneric2Path(destVal, deviceMountDir);
-
-        // Build rsync's arguments as a list so the source/destination paths are
-        // handed to rsync verbatim. There is no shell and no quoting, so a path
-        // containing spaces, quotes or "--rsync-path="-style text can neither be
-        // resplit into extra arguments nor injected as an rsync option.
-        QStringList rsyncArgs;
-        rsyncArgs << "-a";
-
-        // FAT/exFAT can't store Unix permissions/owner/group, so a plain "rsync -a"
-        // exits 23 ("some files/attrs were not transferred") even though the file
-        // data copied fine. Detect such destinations and drop the unsupported
-        // attribute-preservation flags (--modify-window=1 absorbs FAT's 2s time
-        // granularity so unchanged files aren't re-copied every run).
-        const QByteArray fsType = QStorageInfo(dest).fileSystemType().toLower();
-        if(fsType == "vfat" || fsType == "msdos" || fsType == "fat" || fsType == "exfat")
+        if(!isValidSource(it.key()) || !isValidDestination(it.value()))
         {
-            rsyncArgs << "--no-perms" << "--no-owner" << "--no-group" << "--modify-window=1";
-            detailLog << QString("Destination filesystem '%1' has no POSIX attributes; "
-                                 "using FAT/exFAT-safe rsync options").arg(QString::fromUtf8(fsType)) << "\n";
-            detailLog.flush();
+            run.problem(tiBackupResult::Failed, QString("Invalid folder pair <%1> -> <%2>, skipping").arg(it.key(), it.value()));
+            continue;
         }
-
-        rsyncArgs += backupArg;   // --delete / --checksum (set above)
-
-        if(save_log == true)
-        {
-            detailLog << "Feature: Rsync Log will be archived" << "\n";
-            detailLog.flush();
-            QDateTime currentDate = QDateTime::currentDateTime();
-            QString logpathdir = QString("%1/%2").arg(main_settings.getValue("paths/logs").toString(), name);
-            QDir logdir(logpathdir);
-            if(!logdir.exists())
-                logdir.mkpath(logpathdir);
-
-            logpath = QString("%1/%2_%3.log").arg(logpathdir, currentDate.toString("yyyyMMdd-hhmmss"), QString::number(bakLogs.size()));
-            rsyncArgs << QString("--log-file=%1").arg(logpath);
-
-            log.rsync_path = logpath;
-        }
-
-        detailLog << QString("RSYNC Backup: Backup %1 to %2").arg(src, dest) << "\n";
-        detailLog.flush();
-
-        QDir destdir(dest);
-        if(!destdir.exists())
-            destdir.mkpath(dest);
-
-        rsyncArgs << src << dest;
-
-        QString rsyncOutput;
-        log.ret_code = lib.runCommandwithReturnCode(QStringLiteral("rsync"), rsyncArgs, -1, &rsyncOutput);
-        if(log.ret_code != 0)
-        {
-            detailLog << QString("RSYNC Backup failed (rsync exit code %1):").arg(log.ret_code) << "\n";
-            if(!rsyncOutput.trimmed().isEmpty())
-                detailLog << rsyncOutput.trimmed() << "\n";
-            else
-                detailLog << "(rsync produced no output)" << "\n";
-        }
-        else
-        {
-            detailLog << "RSYNC Backup successful." << "\n";
-            if(!rsyncOutput.trimmed().isEmpty())
-                detailLog << rsyncOutput.trimmed() << "\n";
-        }
-        detailLog.flush();
-        bakLogs << log;
+        runRsync(run, *this, QStringLiteral("RSYNC Backup"), it.key(),
+                 TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), QStringList());
     }
 
     // Do SSH source backups if enabled (rsync pull from remote Linux servers).
-    // Mirrors the local rsync loop above; the only differences are the ssh
-    // transport (rsync -e) and the "user@host:path" remote source.
     if(ssh)
     {
         for(const tiBackupJobSSHTarget &target : ssh_targets)
         {
-            std::optional<SSHServer> srvOpt = tiConfSSHServers::instance()->getItemByUuid(target.server_uuid);
-            if(!srvOpt)
+            // A copy, not a reference into the shared singleton: it is used across the
+            // whole (potentially hours-long) transfer, and the main (web) thread may
+            // re-read the config meanwhile.
+            const std::optional<SSHServer> srv = tiConfSSHServers::instance()->getItemByUuid(target.server_uuid);
+            QString err;
+            if(!srv)
             {
-                QString msg = QString("SSH server %1 not found in config").arg(target.server_uuid);
-                bakMessages.append(msg);
-                detailLog << msg << "\n";
-                detailLog.flush();
+                run.problem(tiBackupResult::Failed, QString("SSH server %1 not found in config").arg(target.server_uuid));
                 continue;
             }
-            // Copy out of the shared singleton up front: this reference is used
-            // across the whole (potentially hours-long) transfer, and the main
-            // (web) thread may re-read the config meanwhile. A value copy can't dangle.
-            const SSHServer srv = *srvOpt;
-            if(srv.hostkey.isEmpty())
+            if(!srv->isValid(&err))
             {
-                QString msg = QString("SSH server %1 (%2) has no pinned host key; run 'Test connection' first")
-                                  .arg(srv.name, srv.host);
-                bakMessages.append(msg);
-                detailLog << msg << "\n";
-                detailLog.flush();
+                run.problem(tiBackupResult::Failed, QString("SSH server %1: %2").arg(srv->name, err));
+                continue;
+            }
+            if(srv->hostkey.isEmpty())
+            {
+                run.problem(tiBackupResult::Failed,
+                            QString("SSH server %1 (%2) has no pinned host key; run 'Test connection' first").arg(srv->name, srv->host));
                 continue;
             }
 
@@ -342,642 +848,69 @@ bool tiBackupJob::startBackup(DeviceDiskPartition *part)
             QTemporaryFile knownHosts(QDir::tempPath() + "/tibackup-kh-XXXXXX");
             if(!knownHosts.open())
             {
-                QString msg("Could not stage temporary known_hosts for SSH backup.");
-                bakMessages.append(msg);
-                detailLog << msg << "\n";
-                detailLog.flush();
+                run.problem(tiBackupResult::Failed, QStringLiteral("Could not stage temporary known_hosts for SSH backup."));
                 continue;
             }
-            knownHosts.write(srv.hostkey.toUtf8());
+            knownHosts.write(srv->hostkey.toUtf8());
             knownHosts.flush();
 
-            const QString rsh = sshClient::rshCommand(srv, knownHosts.fileName());
+            // --protect-args: keep the remote path away from the remote shell (no
+            // word-splitting/globbing). -e: the pinned ssh transport.
+            const QStringList transport = QStringList()
+                << "--protect-args" << "-e" << sshClient::rshCommand(*srv, knownHosts.fileName());
 
-            for(const auto &[srcKey, destVal] : target.backupdirs.asKeyValueRange())
+            for(auto it = target.backupdirs.cbegin(); it != target.backupdirs.cend(); ++it)
             {
-                tiBackupJobLog log;
-                const QString remoteSrc = QString("%1@%2:%3").arg(srv.username, srv.host, srcKey);
-                const QString dest = TiBackupLib::convertGeneric2Path(destVal, deviceMountDir);
-                log.source = remoteSrc;
-                log.destination = dest;
-
-                QStringList rsyncArgs;
-                rsyncArgs << "-a";
-
-                const QByteArray fsType = QStorageInfo(dest).fileSystemType().toLower();
-                if(fsType == "vfat" || fsType == "msdos" || fsType == "fat" || fsType == "exfat")
+                if(!isValidRemoteSource(it.key()) || !isValidDestination(it.value()))
                 {
-                    rsyncArgs << "--no-perms" << "--no-owner" << "--no-group" << "--modify-window=1";
-                    detailLog << QString("Destination filesystem '%1' has no POSIX attributes; "
-                                         "using FAT/exFAT-safe rsync options").arg(QString::fromUtf8(fsType)) << "\n";
-                    detailLog.flush();
+                    run.problem(tiBackupResult::Failed, QString("Invalid folder pair <%1> -> <%2>, skipping").arg(it.key(), it.value()));
+                    continue;
                 }
-
-                rsyncArgs += backupArg;   // --delete / --checksum (set above)
-
-                // Protect the remote path from the remote shell (no word-splitting/
-                // globbing) and use the pinned ssh transport.
-                rsyncArgs << "--protect-args";
-                rsyncArgs << "-e" << rsh;
-
-                if(save_log == true)
-                {
-                    detailLog << "Feature: Rsync Log will be archived" << "\n";
-                    detailLog.flush();
-                    QDateTime currentDate = QDateTime::currentDateTime();
-                    QString logpathdir = QString("%1/%2").arg(main_settings.getValue("paths/logs").toString(), name);
-                    QDir logdir(logpathdir);
-                    if(!logdir.exists())
-                        logdir.mkpath(logpathdir);
-
-                    QString logpath = QString("%1/%2_%3.log").arg(logpathdir,
-                        currentDate.toString("yyyyMMdd-hhmmss"), QString::number(bakLogs.size()));
-                    rsyncArgs << QString("--log-file=%1").arg(logpath);
-
-                    log.rsync_path = logpath;
-                }
-
-                detailLog << QString("SSH RSYNC Backup: Backup %1 to %2").arg(remoteSrc, dest) << "\n";
-                detailLog.flush();
-
-                QDir destdir(dest);
-                if(!destdir.exists())
-                    destdir.mkpath(dest);
-
-                rsyncArgs << remoteSrc << dest;
-
-                QString rsyncOutput;
-                log.ret_code = lib.runCommandwithReturnCode(QStringLiteral("rsync"), rsyncArgs, -1, &rsyncOutput);
-                if(log.ret_code != 0)
-                {
-                    detailLog << QString("SSH RSYNC Backup failed (rsync exit code %1):").arg(log.ret_code) << "\n";
-                    if(!rsyncOutput.trimmed().isEmpty())
-                        detailLog << rsyncOutput.trimmed() << "\n";
-                    else
-                        detailLog << "(rsync produced no output)" << "\n";
-                }
-                else
-                {
-                    detailLog << "SSH RSYNC Backup successful." << "\n";
-                    if(!rsyncOutput.trimmed().isEmpty())
-                        detailLog << rsyncOutput.trimmed() << "\n";
-                }
-                detailLog.flush();
-                bakLogs << log;
+                runRsync(run, *this, QStringLiteral("SSH RSYNC Backup"), sshClient::rsyncRemote(*srv, it.key()),
+                         TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), transport);
             }
         }
     }
 
-    // Do PBS backup if enabled
     if(pbs)
-    {
-        // Check if /dev/stdout is a symlink, needed for PBS Backups
-        QFileInfo finfo_stdout("/dev/stdout");
-        if(finfo_stdout.isSymLink())
-        {
-            std::optional<PBServer> pbOpt = tiConfPBServers::instance()->getItemByUuid(pbs_server_uuid);
-            if(pbOpt)
-            {
-                // Copy out of the shared singleton up front: pb is used across a
-                // long PBS restore while the main (web) thread may re-read the
-                // config. A value copy can't dangle.
-                const PBServer pb = *pbOpt;
-                pbsClient *pbs = pbsClient::instanceUnique();
-                pbs->setExpectedFingerprint(pb.fingerprint);
-                HttpStatus::Code status = pb.fingerprint.isEmpty()
-                    ? HttpStatus::Code::BadRequest
-                    : pbs->auth(pb.host, pb.port, pb.username, pb.password);
-                if(status == HttpStatus::Code::OK)
-                {
-                    // Create process environment for proxmox-backup-client
-                    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-                    env.insert("PBS_REPOSITORY", QString("%1@%2:%3").arg(pb.username, pb.host, pbs_server_storage));
-                    env.insert("PBS_PASSWORD", pb.password);
-                    env.insert("PBS_FINGERPRINT", pb.fingerprint);
-                    env.insert("PROXMOX_OUTPUT_FORMAT", "json");
-                    if(!pb.keypass.isEmpty())
-                        env.insert("PBS_ENCRYPTION_PASSWORD", pb.keypass);
+        runPbs(run, *this, deviceMountDir);
 
-                    for(const auto &pbs_groupid : pbs_backup_ids)
-                    {
-                        QList<QString> pbs_id = pbs_groupid.split("/");
-                        // Guard against malformed ids: split("/") on an id without a
-                        // slash yields < 2 elements, so pbs_id[1] would be an
-                        // out-of-bounds access that crashes the daemon.
-                        if(pbs_id.size() < 2 || pbs_id[0].isEmpty() || pbs_id[1].isEmpty())
-                        {
-                            detailLog << "Skipping malformed PBS backup id: " << pbs_groupid << "\n";
-                            detailLog.flush();
-                            continue;
-                        }
-                        QString vmType = pbs_id[0];
-                        QString vmID = pbs_id[1];
-                        // Only vm/ct are packaged below; skip anything else (e.g. host/)
-                        // instead of downloading files that would never be assembled.
-                        if(vmType != "vm" && vmType != "ct")
-                        {
-                            detailLog << "Skipping unsupported PBS backup type '" << vmType << "' for id " << pbs_groupid << "\n";
-                            detailLog.flush();
-                            continue;
-                        }
-                        QDir vmdir(QString("%1/%2").arg(TiBackupLib::convertGeneric2Path(pbs_dest_folder, deviceMountDir), pbs_id[1]));
-                        vmdir.mkpath(vmdir.path());
+    runUserScript(run, scriptAfterBackup, QStringLiteral("after"), scriptUser, deviceMountDir);
 
-                        tiBackupJobPBSLog log;
-                        log.vmid = pbs_groupid;
-
-                        detailLog << "PBS Backup: Start backup for id " << pbs_groupid << " to path " << vmdir.path() << "\n";
-                        detailLog.flush();
-
-                        // Do additional auth to avoid pbs ticket timeouts
-                        pbs->auth(pb.host, pb.port, pb.username, pb.password);
-                        pbsClient::HttpResponse ret = pbs->getDatastoreSnapshots(pbs_server_storage, pbs_id[1], pbs_id[0]);
-                        if(ret.status == HttpStatus::Code::OK)
-                        {
-                            QJsonArray snapshots = ret.data.object()["data"].toArray();
-                            if(snapshots.count() > 0)
-                            {
-                                // Get last backup
-                                int lb = 0, li = 0;
-                                for(int i=0; i < snapshots.count(); i++)
-                                {
-                                    QJsonObject snap = snapshots[i].toObject();
-                                    if(snap["backup-time"].toInt() > lb) {
-                                        li = i;
-                                        lb = snap["backup-time"].toInt();
-                                    }
-                                }
-
-                                QJsonObject snap = snapshots[li].toObject();
-                                qint64 blastbackup = snap["backup-time"].toInt();
-                                QDateTime dt = QDateTime::fromMSecsSinceEpoch(blastbackup * 1000).toUTC();
-                                detailLog << "Newest backup file for" << pbs_groupid << " from " << dt.toString(Qt::ISODate) << "\n";
-                                detailLog.flush();
-
-                                QString vmConf = "";
-                                QStringList vmImages;
-
-                                bool errDownloadFiles = false;
-                                QJsonArray files = snap["files"].toArray();
-                                for(int j=0; j < files.count(); j++)
-                                {
-                                    QRegularExpression re("^(.*?)\\.[^.]*$");
-                                    QRegularExpressionMatch match = re.match(files[j].toObject()["filename"].toString());
-                                    QString file = match.captured(1);
-
-                                    QString respec = QString("%1/%2").arg(pbs_groupid, dt.toString(Qt::ISODate));
-                                    detailLog << "Backup restore :: " << file << " orig::" << files[j].toObject()["filename"].toString() << "\n";
-                                    detailLog.flush();
-
-                                    if(file.endsWith(".conf"))
-                                    {
-                                        vmConf = file;
-                                    }
-                                    else if(file.endsWith(".pxar") || file.endsWith(".img"))
-                                    {
-                                        vmImages << file;
-                                    }
-                                    else
-                                    {
-                                        detailLog << "File " << file << " not needed, skipping" << "\n";
-                                        detailLog.flush();
-                                        continue;
-                                    }
-
-                                    // If to be restored file exists delete it because proxmox-backup-client cannot overwrite files
-                                    if(QFile::exists(vmdir.path().append("/").append(file)))
-                                    {
-                                        detailLog << "File " << file << " already exists on target, deleting" << "\n";
-                                        detailLog.flush();
-                                        QFile::remove(QString("%1/%2").arg(vmdir.path(), file));
-                                    }
-
-                                    QProcess p;
-                                    p.setProcessEnvironment(env);
-                                    p.setProcessChannelMode(QProcess::MergedChannels);
-                                    QStringList startargs = QStringList() << "restore" << respec << file << vmdir.path().append("/").append(file);
-                                    if(!pb.keyfile.isEmpty())
-                                    {
-                                        if(QFile::exists(pb.keyfile))
-                                        {
-                                            startargs << "--keyfile" << pb.keyfile;
-                                        }
-                                        else
-                                        {
-                                            QString errmsg = QString("Encryption file %1 not found!").arg(pb.keyfile);
-                                            log.errmsg.append(errmsg).append(", ");
-                                            detailLog << errmsg << "\n";
-                                            detailLog.flush();
-                                            errDownloadFiles = true;
-                                        }
-                                    }
-                                    detailLog << "Start PBS backup cmd: " << "proxmox-backup-client " << startargs.join(",") << "\n";
-                                    detailLog.flush();
-                                    p.start("proxmox-backup-client", startargs);
-                                    p.waitForStarted(-1);
-                                    p.waitForFinished(-1);
-                                    if(p.exitCode() == 0)
-                                    {
-                                        detailLog << "Successful backup for " << respec << file << p.readAll() << "\n";
-                                    }
-                                    else
-                                    {
-                                        QByteArray err = p.readAll();
-                                        log.errmsg.append(err).append(", ");
-                                        detailLog << "Failed backup for " << respec << file << err << "\n";
-                                        errDownloadFiles = true;
-                                    }
-                                    detailLog.flush();
-                                    p.close();
-                                }
-
-                                // Check if download is success, otherwise skip this VM
-                                if(errDownloadFiles) {
-                                    QString errmsg("Error processing proxmox-backup-client, check logs for details!");
-                                    log.errmsg.append(errmsg).append(", ");
-                                    detailLog << errmsg << "\n";
-                                    detailLog.flush();
-                                    continue;
-                                }
-
-                                // Package VM depending on type
-                                if(vmType == "vm")
-                                {
-                                    const QString base = vmdir.path();
-                                    // Each image is one "devname=path" argv token; no shell,
-                                    // so paths with spaces/metacharacters stay intact.
-                                    QStringList imageArgs;
-                                    for(const auto &img : vmImages)
-                                    {
-                                        const QString devname = img.split(".")[0];
-                                        imageArgs << QString("%1=%2/%3").arg(devname, base, img);
-                                    }
-
-                                    // Cleanup old backups (shell-free glob)
-                                    {
-                                        QDir d(base);
-                                        for(const QString &f : d.entryList(QStringList() << "vzdump-qemu-*", QDir::Files))
-                                            QFile::remove(d.filePath(f));
-                                    }
-
-                                    detailLog << "Start compressing VM\n";
-                                    QString outName = QString("vzdump-qemu-%1-%2.vma.zst").arg(vmID, dt.toString("yyyy_MM_dd-hh_mm_ss"));
-                                    const QString vmConfPath = QString("%1/%2").arg(base, vmConf);
-                                    const QString outPath = QString("%1/%2").arg(base, outName);
-
-                                    // Run "vma create /dev/stdout -c <conf> <dev=img>..." piped into
-                                    // "zstd -f -3 -T4 -o <out>" without bash, via QProcess chaining.
-                                    QStringList vmaArgs = QStringList() << "create" << "/dev/stdout" << "-c" << vmConfPath;
-                                    vmaArgs << imageArgs;
-                                    detailLog << "Execute VMA-ZStd: vma " << vmaArgs.join(" ") << " | zstd -f -3 -T4 -o " << outPath << "\n";
-                                    detailLog.flush();
-
-                                    QProcess vma;
-                                    QProcess zstd;
-                                    vma.setStandardOutputProcess(&zstd);
-                                    vma.start(QStringLiteral("vma"), vmaArgs);
-                                    zstd.start(QStringLiteral("zstd"), QStringList() << "-f" << "-3" << "-T4" << "-o" << outPath);
-                                    vma.waitForStarted(-1);
-                                    zstd.waitForStarted(-1);
-                                    vma.waitForFinished(-1);
-                                    zstd.waitForFinished(-1);
-                                    const bool pipeOk = vma.exitStatus() == QProcess::NormalExit && vma.exitCode() == 0
-                                                     && zstd.exitStatus() == QProcess::NormalExit && zstd.exitCode() == 0;
-
-                                    if(pipeOk)
-                                    {
-                                        QFileInfo outInfo(outPath);
-                                        if(outInfo.size() > 1000) {
-                                            QString msg = QString("Successful backup, files: %1, archive: %2 (Size: %3GB)").arg(vmImages.join(" "), outName).arg(QString::number(outInfo.size()/1024/1024/1024, 'f', 2));
-                                            log.msg.append(msg);
-                                            detailLog << msg << "\n";
-                                        } else {
-                                            QString msg = QString("Failed backup, compression or packaging produced an empty archive: %1").arg(outName);
-                                            log.errmsg.append(msg);
-                                            detailLog << msg << "\n";
-                                        }
-                                    }
-                                    else
-                                    {
-                                        QString msg = QString("Compression or packaging failed for %1 (vma exit %2, zstd exit %3)").arg(outName).arg(vma.exitCode()).arg(zstd.exitCode());
-                                        log.errmsg.append(msg);
-                                        detailLog << msg << "\n";
-                                    }
-                                    detailLog.flush();
-                                }
-                                else if(vmType == "ct")
-                                {
-                                    const QString base = vmdir.path();
-                                    QString outName = QString("vzdump-lxc-%1-%2.tar.zst").arg(vmID, dt.toString("yyyy_MM_dd-hh_mm_ss"));
-                                    const QString imgDir = QString("%1/%2").arg(base, vmImages[0]);
-                                    vmdir.mkpath(QString("%1/etc/vzdump/").arg(imgDir));
-                                    QFile::copy(QString("%1/%2").arg(base, vmConf), QString("%1/etc/vzdump/%2").arg(imgDir, vmConf));
-
-                                    // Cleanup old backups (shell-free glob)
-                                    {
-                                        QDir d(base);
-                                        for(const QString &f : d.entryList(QStringList() << "vzdump-lxc-*", QDir::Files))
-                                            QFile::remove(d.filePath(f));
-                                    }
-
-                                    detailLog << "Start compressing CT\n";
-                                    const QString tarPath = QString("%1/ct.tar").arg(base);
-                                    const QString outPath = QString("%1/%2").arg(base, outName);
-                                    if(lib.runCommandwithReturnCode(QStringLiteral("tar"), QStringList() << "-C" << imgDir << "-cf" << tarPath << ".", -1) == 0)
-                                    {
-                                        if(lib.runCommandwithReturnCode(QStringLiteral("zstd"), QStringList() << "-f" << "-3" << "-T4" << "--rm" << tarPath << "-o" << outPath, -1) == 0)
-                                        {
-                                            QFileInfo outInfo(outPath);
-                                            if(outInfo.size() > 1000) {
-                                                QString msg = QString("Successful backup, files: %1, archive: %2 (Size: %3GB)").arg(vmImages.join(" "), outName).arg(QString::number(outInfo.size()/1024/1024/1024, 'f', 2));
-                                                log.msg.append(msg);
-                                                detailLog << msg << "\n";
-                                            } else {
-                                                QString msg = QString("Failed backup, compression produced an empty archive: %1").arg(outName);
-                                                log.errmsg.append(msg);
-                                                detailLog << msg << "\n";
-                                            }
-                                        }
-                                        else
-                                        {
-                                            QString msg = QString("Compression failed for %1 (zstd)").arg(outName);
-                                            log.errmsg.append(msg);
-                                            detailLog << msg << "\n";
-                                        }
-                                    }
-                                    else
-                                    {
-                                        QString msg = QString("Packaging failed for %1 (tar)").arg(outName);
-                                        log.errmsg.append(msg);
-                                        detailLog << msg << "\n";
-                                    }
-                                    detailLog.flush();
-                                }
-
-                                // Cleanup
-                                vmdir.remove(vmdir.path().append("/").append(vmConf));
-                                for(const auto &image : vmImages)
-                                {
-                                    if(vmType == "ct") {
-                                        QDir archive_dir(vmdir.path().append("/").append(image));
-                                        archive_dir.removeRecursively();
-                                        detailLog << "Cleanup, remove dir " << vmdir.path().append("/").append(image) << "\n";
-                                    }
-                                    else {
-                                        vmdir.remove(vmdir.path().append("/").append(image));
-                                        detailLog << "Cleanup, remove file " << vmdir.path().append("/").append(image) << "\n";
-                                    }
-                                    detailLog.flush();
-                                }
-                            }
-                            else
-                            {
-                                QString msg = QString("VM-ID %1 has no backups, skipping").arg(pbs_groupid);
-                                pbsMessages.append(msg);
-                                detailLog << msg << "\n";
-                            }
-
-                        }
-                        else
-                        {
-                            QString msg = QString("PBS datastore listing for %1 not successful").arg(pbs_groupid);
-                            pbsMessages.append(msg);
-                            detailLog << msg << "\n";
-                        }
-
-                        bakPBSLogs << log;
-                    }
-                }
-                else
-                {
-                    QString msg = pb.fingerprint.isEmpty()
-                        ? QString("PBS %1 (%2) has no pinned TLS fingerprint; run 'Test connection' and save it first").arg(pb.name, pb.host)
-                        : QString("PBS %1 auth not successful").arg(pbs_server_uuid);
-                    pbsMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                pbs->deleteLater();
-            }
-            else
-            {
-                QString msg = QString("PBS %1 not found in config").arg(pbs_server_uuid);
-                pbsMessages.append(msg);
-                detailLog << msg << "\n";
-            }
-        } else {
-            QString msg = QString("File /dev/stdout is not a symlink, system integrity error! Cannot start PBS backup!");
-            pbsMessages.append(msg);
-            detailLog << msg << "\n";
-        }
-        detailLog.flush();
-    }
-
-    // Execute external script after backup if set. Same rules as the before-backup
-    // block: confined to the scripts directory, run unprivileged as scriptUser.
-    if(!scriptAfterBackup.isEmpty())
-    {
-        const QString scriptPath = TiBackupLib::confineToScriptsDir(scriptAfterBackup);
-        if(scriptPath.isEmpty())
-        {
-            QString msg = QString("Script after Backup <%1> is outside the scripts directory or missing, skipping").arg(scriptAfterBackup);
-            bakMessages.append(msg);
-            detailLog << msg << "\n";
-            detailLog.flush();
-        }
-        else
-        {
-            detailLog << QString("Run script after backup: Script <%1> will be taken as template").arg(scriptPath) << "\n";
-            detailLog.flush();
-
-            QFile script(scriptPath);
-            script.open(QIODevice::ReadOnly | QIODevice::Text);
-            QString scriptSource = QString(script.readAll());
-            script.close();
-
-            QString tmpSource = TiBackupLib::convertGeneric2Path(scriptSource, deviceMountDir);
-
-            // Private temp file (O_EXCL) staged in a nested scope so its write fd is
-            // closed (QTemporaryFile destroyed) before exec — otherwise execve() gives
-            // ETXTBSY. See the before-backup block for the full rationale.
-            QString tmpfilename;
-            {
-                QTemporaryFile tmpScript(QDir::tempPath() + "/tibackup-XXXXXX.sh");
-                tmpScript.setAutoRemove(false);
-                if(tmpScript.open())
-                {
-                    tmpfilename = tmpScript.fileName();
-                    tmpScript.write(tmpSource.toUtf8());
-                    tmpScript.flush();
-                    tmpScript.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-                }
-            }
-            if(tmpfilename.isEmpty())
-            {
-                QString msg("Script after Backup could not be staged.");
-                bakMessages.append(msg);
-                detailLog << msg << "\n";
-                detailLog.flush();
-            }
-            else
-            {
-                detailLog << QString("Computed Script <%1> will be executed after backup as user '%2':").arg(tmpfilename, scriptUser) << "\n";
-                detailLog << "------------------------------" << "\n";
-                detailLog << tmpSource << "\n";
-                detailLog << "------------------------------" << "\n";
-                detailLog.flush();
-
-                const int rc = lib.runScriptAsUser(tmpfilename, scriptUser, -1);
-                if(rc == -1)
-                {
-                    QString msg = QString("Script after Backup NOT run: run-user '%1' not found (refusing to run as root).").arg(scriptUser);
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                else if(rc != 0)
-                {
-                    QString msg = QString("Script after Backup was not executed properly.");
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                else
-                {
-                    QString msg = QString("Script after Backup was executed properly.");
-                    bakMessages.append(msg);
-                    detailLog << msg << "\n";
-                }
-                detailLog.flush();
-                QFile::remove(tmpfilename);
-            }
-        }
-    }
-
-    // We notify the recipients now about the status
-    if(notify == true)
-    {
-        detailLog << "We send notification now to " << notifyRecipients << "\n";
-        detailLog.flush();
-
-        // Sender is configurable (smtp/from); fall back to the historical default
-        // if the key is unset (e.g. a config that predates seeding).
-        QString mailFrom = main_settings.getValue("smtp/from").toString();
-        if(mailFrom.isEmpty())
-            mailFrom = tibackup_config::mail_from_default;
-
-        const QString mailSubject = QString("Information for backupjob <%1>").arg(name);
-
-        QString mailMsg = QString("Backupjob <%1> was executed, you can now detach drive %2. \n\nGenerated backup information: \n\n").arg(name, device);
-        if(bakMessages.count() == 0)
-        {
-            mailMsg.append(QString("  Backup scripts are okay.\n"));
-        }
-        for(const auto &msg : bakMessages)
-        {
-            mailMsg.append(QString("  %1\n").arg(msg));
-        }
-
-        if(pbs)
-        {
-            bool pbsok = true;
-            for(const auto &pbslog : bakPBSLogs)
-            {
-                if(!pbslog.errmsg.isEmpty())
-                    pbsok = false;
-            }
-
-            if(pbsMessages.count() == 0 && pbsok)
-            {
-                mailMsg.append(QString("  PBS-Backup is okay.\n"));
-            }
-            else
-            {
-                mailMsg.append(QString("  PBS-Backup problems occurred, see below.\n"));
-            }
-
-            for(const auto &msg : pbsMessages)
-            {
-                mailMsg.append(QString("  %1\n").arg(msg));
-            }
-        }
-
-        // PBS status
-        if(pbs)
-        {
-            mailMsg.append(QString("\nPBS status information: \n\n"));
-            for(const auto &log : bakPBSLogs)
-            {
-                if(log.errmsg.isEmpty())
-                    mailMsg.append(QString("  %1 -> %2\n").arg(log.vmid, log.msg));
-                else
-                    mailMsg.append(QString("  %1 -> %2, err: %3\n").arg(log.vmid, log.msg, log.errmsg));
-            }
-        }
-
-        // Rsync status
-        mailMsg.append(QString("\nRsync status information: \n\n"));
-        for(const auto &log : bakLogs)
-        {
-            mailMsg.append(QString("  %1 -> %2 :: %3\n").arg(log.source, log.destination, exitCodesRsync::getMsg(log.ret_code)));
-        }
-
-        // Attach the per-leg rsync logs (when the job keeps them). Attachment names
-        // are the real log file names; the mailer base64-encodes them.
-        QStringList mailAttachments;
-        if(save_log == true && bakLogs.size() > 0)
-        {
-            for(int ia=0; ia<bakLogs.size(); ia++)
-            {
-                logpath = bakLogs.at(ia).rsync_path;
-                if(QFile::exists(logpath))
-                    mailAttachments << logpath;
-            }
-        }
-
-        // One transport for both notifications and the web "test mail": honours the
-        // configured port + security (none/STARTTLS/SSL). Password is stored base64.
-        tiBackupMailer::Params mp;
-        mp.server   = main_settings.getValue("smtp/server").toString();
-        mp.port     = main_settings.getValue("smtp/port").toInt();   // 0 -> mailer uses 25
-        mp.security = tiBackupMailer::securityFromString(main_settings.getValue("smtp/security").toString());
-        mp.auth     = main_settings.getValue("smtp/auth").toBool();
-        mp.username = main_settings.getValue("smtp/username").toString();
-        mp.password = QString::fromUtf8(QByteArray::fromBase64(main_settings.getValue("smtp/password").toString().toLatin1()));
-        mp.from     = mailFrom;
-
-        const tiBackupMailer::Result mres =
-            tiBackupMailer::send(mp, notifyRecipients, mailSubject, mailMsg, mailAttachments);
-        if(mres.ok)
-            detailLog << "tiBackupJob::startBackup() -> Mail message was send successfully to " << notifyRecipients << "\n";
-        else
-            detailLog << "tiBackupJob::startBackup() -> Mail message was NOT send. Error occured: " << mres.message << "\n";
-
-        QDateTime currentFinishDate = QDateTime::currentDateTime();
-        detailLog << QString("Backup job finished at %1!").arg(currentFinishDate.toString("yyyy-MM-dd_HH-mm")) << "\n";
-        detailLog.flush();
-    }
-
-    // Unmount the target after a successful backup unless the job opts out (e.g. a
+    // Unmount the target after a backup unless the job opts out (e.g. a
     // permanently-mounted internal disk). Default is on so a removable drive can be
     // safely detached afterwards. This unmounts even when the drive was ALREADY
     // mounted at job start (e.g. auto-mounted by the OS on insertion) - which is the
     // common case on a server and the reason a plain "we mounted it" guard would
     // wrongly leave the drive mounted.
-    if(umount_after_backup)
+    // Done BEFORE the notification: the mail tells the user whether the drive can be
+    // detached, and only now do we know.
+    QString driveState;
+    if(!umount_after_backup)
     {
-        if(!lib.umountPartition(part))
-        {
-            detailLog << "Warning: the backup target could not be unmounted (still busy?); "
-                         "leaving it mounted." << "\n";
-            detailLog.flush();
-        }
+        run.note(QString("Note: 'unmount after backup' is disabled for this job; leaving the "
+                         "target mounted on %1.").arg(deviceMountDir));
+        driveState = QString("Drive %1 stays mounted.").arg(device);
+    }
+    else if(lib.umountPartition(part))
+    {
+        driveState = QString("You can now detach drive %1.").arg(device);
     }
     else
     {
-        detailLog << "Note: 'unmount after backup' is disabled for this job; leaving the "
-                     "target mounted on " << deviceMountDir << "." << "\n";
-        detailLog.flush();
+        run.problem(tiBackupResult::Warning,
+                    QStringLiteral("Warning: the backup target could not be unmounted (still busy?); leaving it mounted."));
+        driveState = QString("Do NOT detach drive %1: it is still in use and could not be unmounted.").arg(device);
     }
 
-    return true;
+    const QString what = run.result == tiBackupResult::Failed
+        ? QString("Backupjob <%1> FAILED, the backup is incomplete.").arg(name)
+        : QString("Backupjob <%1> was executed.").arg(name);
+    sendNotification(run, *this, what + " " + driveState);
+
+    run.note(QString("Backup job finished at %1 with result %2!")
+                 .arg(QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm"), resultTag(run.result)));
+    return run.result;
 }
 
 QDataStream &operator<<(QDataStream &ds, const tiBackupJob &obj)

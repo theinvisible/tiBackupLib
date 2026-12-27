@@ -55,7 +55,18 @@ backupManager::backupStatus backupManager::getBackupStatus(const QString &name)
 
 void backupManager::onBackupFinished(const QString &name, bool ok)
 {
-    const backupStatus status = ok ? backupStatus::finished : backupStatus::failed;
+    onBackupResult(name, ok ? tiBackupResult::Success : tiBackupResult::Failed);
+}
+
+void backupManager::onBackupResult(const QString &name, tiBackupResult result)
+{
+    backupStatus status = backupStatus::failed;
+    switch(result)
+    {
+    case tiBackupResult::Success: status = backupStatus::finished; break;
+    case tiBackupResult::Warning: status = backupStatus::warning;  break;
+    case tiBackupResult::Failed:  status = backupStatus::failed;   break;
+    }
     (*backups)[name] = status;
     emit statusChanged(name, status);
 }

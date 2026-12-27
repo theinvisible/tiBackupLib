@@ -26,6 +26,8 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <QTemporaryFile>
 #include <QTextStream>
 #include <QDir>
+#include <QHash>
+#include <QRegularExpression>
 
 #include "tibackuplib.h"
 
@@ -66,7 +68,12 @@ QStringList sshClient::sshArgv(const SSHServer &srv, const QString &knownHostsPa
 
 QString sshClient::rshCommand(const SSHServer &srv, const QString &knownHostsPath)
 {
-    return QString("ssh %1").arg(sshOptions(srv, knownHostsPath).join(" "));
+    // rsync splits the -e string on spaces but honours single quotes, with a doubled
+    // quote standing for a literal one (see "-e" in rsync(1)).
+    QString cmd = QStringLiteral("ssh");
+    for(QString a : sshOptions(srv, knownHostsPath))
+        cmd += QStringLiteral(" '%1'").arg(a.replace(QLatin1Char('\''), QStringLiteral("''")));
+    return cmd;
 }
 
 bool sshClient::scanHostKey(const QString &host, uint port, QString *hostkey, QString *fingerprint)
@@ -78,7 +85,9 @@ bool sshClient::scanHostKey(const QString &host, uint port, QString *hostkey, QS
     // two, so filter '#' and blank lines to keep only the known_hosts entries.
     QString scanOut;
     QStringList scanArgs;
-    scanArgs << "-T" << "10" << "-p" << QString::number(port) << host;
+    // One connection per type. Name the usual ones to keep their number down: an OpenSSH
+    // server (9.8 and later) locks out clients that keep connecting without logging in.
+    scanArgs << "-t" << "ed25519,ecdsa,rsa" << "-T" << "10" << "-p" << QString::number(port) << "--" << host;
     lib.runCommandwithReturnCode(QStringLiteral("ssh-keyscan"), scanArgs, 20000, &scanOut);
 
     QStringList keyLines;
@@ -97,69 +106,143 @@ bool sshClient::scanHostKey(const QString &host, uint port, QString *hostkey, QS
     if(hostkey)
         *hostkey = keys;
 
-    // Derive human-readable fingerprints for display via ssh-keygen -lf.
     if(fingerprint)
-    {
-        QTemporaryFile kf(QDir::tempPath() + "/tibackup-hk-XXXXXX");
-        if(kf.open())
-        {
-            kf.write(keys.toUtf8());
-            kf.flush();
-            QString fpOut;
-            QStringList fpArgs;
-            fpArgs << "-l" << "-f" << kf.fileName();
-            lib.runCommandwithReturnCode(QStringLiteral("ssh-keygen"), fpArgs, 10000, &fpOut);
-            *fingerprint = fpOut.trimmed();
-        }
-    }
+        *fingerprint = keyFingerprint(keys);
 
     return true;
+}
+
+QString sshClient::keyFingerprint(const QString &hostkey)
+{
+    QTemporaryFile kf(QDir::tempPath() + "/tibackup-hk-XXXXXX");
+    if(hostkey.isEmpty() || !kf.open())
+        return QString();
+    kf.write(hostkey.toUtf8());
+    kf.flush();
+
+    TiBackupLib lib;
+    QString out;
+    const int rc = lib.runCommandwithReturnCode(QStringLiteral("ssh-keygen"),
+                                                QStringList() << "-l" << "-f" << kf.fileName(), 10000, &out);
+    return rc == 0 ? out.trimmed() : QString();
+}
+
+namespace {
+
+// known_hosts lines -> key type => key
+QHash<QString, QString> parseHostKeys(const QString &hostkey)
+{
+    QHash<QString, QString> keys;
+    for(const QString &line : hostkey.split('\n'))
+    {
+        const QStringList f = line.simplified().split(QLatin1Char(' '));
+        if(f.size() >= 3 && !f.at(0).startsWith(QLatin1Char('#')))
+            keys.insert(f.at(1), f.at(2));
+    }
+    return keys;
+}
+
+} // namespace
+
+bool sshClient::hostKeysMatch(const QString &pinned, const QString &scanned)
+{
+    const QHash<QString, QString> a = parseHostKeys(pinned);
+    const QHash<QString, QString> b = parseHostKeys(scanned);
+    bool common = false;
+    for(auto it = a.cbegin(); it != a.cend(); ++it)
+    {
+        const auto other = b.constFind(it.key());
+        if(other == b.cend())
+            continue;
+        if(other.value() != it.value())
+            return false;
+        common = true;
+    }
+    return common;
+}
+
+bool sshClient::validHostKey(const QString &hostkey)
+{
+    // No @markers: "@cert-authority" would turn a pinned key into a trusted CA.
+    static const QRegularExpression re(
+        QStringLiteral("\\A[^\\s@#]\\S* [a-z0-9@.-]+ [A-Za-z0-9+/]+={0,2}\\z"));
+    bool any = false;
+    for(const QString &line : hostkey.split('\n'))
+    {
+        if(line.trimmed().isEmpty())
+            continue;
+        if(!re.match(line.trimmed()).hasMatch())
+            return false;
+        any = true;
+    }
+    return any;
+}
+
+QString sshClient::rsyncRemote(const SSHServer &srv, const QString &path)
+{
+    const QString host = srv.host.contains(QLatin1Char(':')) ? QStringLiteral("[%1]").arg(srv.host) : srv.host;
+    return srv.username + QLatin1Char('@') + host + QLatin1Char(':') + path;
 }
 
 sshClient::TestResult sshClient::test(const SSHServer &srv)
 {
     TestResult res;
 
-    // Always (re)capture the host key on an explicit test so the admin can pin it.
-    QString hostkey, fingerprint;
-    if(!scanHostKey(srv.host, srv.port, &hostkey, &fingerprint))
+    if(!srv.isValid(&res.message))
+        return res;
+
+    // With a pinned key simply try to log in: ssh itself refuses to go on if the host
+    // presents a different one. Only if that fails find out what the host presents.
+    // Scanning first every time would count as abuse (see scanHostKey()).
+    if(!srv.hostkey.isEmpty())
     {
-        res.ok = false;
-        res.message = QStringLiteral("Host key scan failed (host unreachable or SSH not responding).");
+        QTemporaryFile kh(QDir::tempPath() + "/tibackup-kh-XXXXXX");
+        if(!kh.open())
+        {
+            res.message = QStringLiteral("Could not create temporary known_hosts file.");
+            return res;
+        }
+        kh.write(srv.hostkey.toUtf8());
+        kh.flush();
+
+        TiBackupLib lib;
+        QStringList args = sshArgv(srv, kh.fileName());
+        args << "--" << QString("%1@%2").arg(srv.username, srv.host);
+        args << QStringLiteral("true");
+
+        QString out;
+        if(lib.runCommandwithReturnCode(QStringLiteral("ssh"), args, 20000, &out) == 0)
+        {
+            res.ok = true;
+            res.hostkey = srv.hostkey;
+            res.fingerprint = keyFingerprint(srv.hostkey);
+            return res;
+        }
+        res.message = out.trimmed().isEmpty() ? QStringLiteral("SSH connection/auth failed.") : out.trimmed();
+    }
+
+    if(!scanHostKey(srv.host, srv.port, &res.hostkey, &res.fingerprint))
+    {
+        if(res.message.isEmpty())
+            res.message = QStringLiteral("Host key scan failed (host unreachable or SSH not responding).");
         return res;
     }
-    res.hostkey = hostkey;
-    res.fingerprint = fingerprint;
 
-    // Verify public-key auth against the freshly scanned key.
-    QTemporaryFile kh(QDir::tempPath() + "/tibackup-kh-XXXXXX");
-    if(!kh.open())
-    {
-        res.ok = false;
-        res.message = QStringLiteral("Could not create temporary known_hosts file.");
-        return res;
-    }
-    kh.write(hostkey.toUtf8());
-    kh.flush();
-
-    TiBackupLib lib;
-    QStringList args = sshArgv(srv, kh.fileName());
-    args << QString("%1@%2").arg(srv.username, srv.host);
-    args << QStringLiteral("true");
-
-    QString out;
-    const int rc = lib.runCommandwithReturnCode(QStringLiteral("ssh"), args, 20000, &out);
-    res.ok = (rc == 0);
-    if(!res.ok)
-        res.message = out.trimmed().isEmpty()
-            ? QStringLiteral("SSH connection/auth failed.")
-            : out.trimmed();
+    // Never log in to a server whose identity nobody has confirmed: whoever answers
+    // could accept any key and be pinned as the genuine server.
+    if(srv.hostkey.isEmpty())
+        res.message = QStringLiteral("The host key is not confirmed yet.");
+    else if(!hostKeysMatch(srv.hostkey, res.hostkey))
+        res.message = QStringLiteral("The host key has CHANGED since it was pinned.");
     return res;
 }
 
 sshClient::ListResult sshClient::listDir(const SSHServer &srv, const QString &path)
 {
     ListResult res;
+
+    if(!srv.isValid(&res.message))
+        return res;
 
     if(srv.hostkey.isEmpty())
     {
@@ -182,7 +265,7 @@ sshClient::ListResult sshClient::listDir(const SSHServer &srv, const QString &pa
 
     TiBackupLib lib;
     QStringList args = sshArgv(srv, kh.fileName());
-    args << QString("%1@%2").arg(srv.username, srv.host);
+    args << "--" << QString("%1@%2").arg(srv.username, srv.host);
     // Single argv element => ssh forwards it verbatim to the remote shell. The
     // path is shell-quoted so spaces/metacharacters can't be re-split or injected.
     // `ls -1Ap` lists one entry per line with a trailing '/' on directories.
@@ -228,6 +311,9 @@ sshClient::MkdirResult sshClient::mkdir(const SSHServer &srv, const QString &pat
 {
     MkdirResult res;
 
+    if(!srv.isValid(&res.message))
+        return res;
+
     if(srv.hostkey.isEmpty())
     {
         res.ok = false;
@@ -254,7 +340,7 @@ sshClient::MkdirResult sshClient::mkdir(const SSHServer &srv, const QString &pat
 
     TiBackupLib lib;
     QStringList args = sshArgv(srv, kh.fileName());
-    args << QString("%1@%2").arg(srv.username, srv.host);
+    args << "--" << QString("%1@%2").arg(srv.username, srv.host);
     // Single argv element => ssh forwards it verbatim to the remote shell. The
     // path is shell-quoted so spaces/metacharacters can't be re-split or injected.
     args << QString("mkdir -- %1").arg(shellQuote(path));

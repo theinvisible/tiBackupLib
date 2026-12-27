@@ -32,7 +32,13 @@ public:
     static Security securityFromString(const QString &s);
     static QString  securityToString(Security s);
 
-    // Send a message. Any attachmentPaths that exist are attached (Poco base64-
+    // Split a "a@x, b@y; c@z" list into trimmed, non-empty addresses.
+    static QStringList splitRecipients(const QString &recipients);
+
+    // Send a message. `recipient` may list several addresses. Never blocks for good:
+    // connecting and every read/write have a timeout. With StartTls the message (and
+    // the password) is only sent once the connection is really encrypted.
+    // Any attachmentPaths that exist are attached (Poco base64-
     // encodes them into a multipart/mixed message).
     static Result send(const Params &p, const QString &recipient,
                        const QString &subject, const QString &body,

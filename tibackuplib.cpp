@@ -48,6 +48,41 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include "config.h"
 #include "ticonf.h"
 
+namespace {
+
+// Same codes as timeout(1) and the shell use.
+constexpr int kExitTimeout     = 124;
+constexpr int kExitNotStarted  = 127;
+
+// Wait for `proc` and return its exit code. QProcess::exitCode() is only meaningful
+// for a process that ran to its end: after an expired timeout it still reads 0, which
+// callers would take for success. So kill the process and report a failure instead.
+int waitForExit(QProcess &proc, int timeout)
+{
+    if(!proc.waitForStarted(timeout))
+    {
+        qWarning() << "TiBackupLib: could not start" << proc.program() << ":" << proc.errorString();
+        if(proc.state() != QProcess::NotRunning)
+        {
+            proc.kill();
+            proc.waitForFinished(5000);
+        }
+        return kExitNotStarted;
+    }
+    if(!proc.waitForFinished(timeout) && proc.state() != QProcess::NotRunning)
+    {
+        qWarning() << "TiBackupLib:" << proc.program() << "did not finish within" << timeout << "ms, killing it";
+        proc.kill();
+        proc.waitForFinished(5000);
+        return kExitTimeout;
+    }
+    if(proc.exitStatus() != QProcess::NormalExit && proc.exitCode() == 0)
+        return kExitNotStarted;
+    return proc.exitCode();
+}
+
+} // namespace
+
 TiBackupLib::TiBackupLib()
 {
 }
@@ -114,6 +149,7 @@ QList<DeviceDisk> TiBackupLib::getAttachedDisks()
         udev_device_unref(dev);
     }
     udev_enumerate_unref(enumerate);
+    udev_unref(udev);
 
     return disks;
 }
@@ -261,7 +297,8 @@ QString TiBackupLib::mountPartition(DeviceDiskPartition *part, tiBackupJob *job)
             QFile script(job->encLUKSFilePath);
             if(!script.exists())
                 return "";
-            script.open(QIODevice::ReadOnly | QIODevice::Text);
+            if(!script.open(QIODevice::ReadOnly | QIODevice::Text))
+                return "";
             pass = QString(script.readAll()).trimmed();
             script.close();
         }
@@ -415,13 +452,12 @@ int TiBackupLib::runCommandwithReturnCode(const QString &cmd, int timeout, QStri
     if(output != nullptr)
         proc.setProcessChannelMode(QProcess::MergedChannels);
     proc.startCommand(cmd, QIODevice::ReadOnly);
-    proc.waitForStarted(timeout);
-    proc.waitForFinished(timeout);
+    const int rc = waitForExit(proc, timeout);
 
     if(output != nullptr)
         *output = QString::fromUtf8(proc.readAll());
 
-    return proc.exitCode();
+    return rc;
 }
 
 int TiBackupLib::runCommandwithReturnCode(const QString &program, const QStringList &args,
@@ -433,13 +469,12 @@ int TiBackupLib::runCommandwithReturnCode(const QString &program, const QStringL
     if(output != nullptr)
         proc.setProcessChannelMode(QProcess::MergedChannels);
     proc.start(program, args, QIODevice::ReadOnly);
-    proc.waitForStarted(timeout);
-    proc.waitForFinished(timeout);
+    const int rc = waitForExit(proc, timeout);
 
     if(output != nullptr)
         *output = QString::fromUtf8(proc.readAll());
 
-    return proc.exitCode();
+    return rc;
 }
 
 int TiBackupLib::runCommandwithReturnCode(const QString &program, const QStringList &args,
@@ -449,12 +484,10 @@ int TiBackupLib::runCommandwithReturnCode(const QString &program, const QStringL
 
     QProcess proc;
     proc.start(program, args, QIODevice::ReadWrite);
-    proc.waitForStarted(timeout);
     proc.write(stdinData);
     proc.closeWriteChannel();
-    proc.waitForFinished(timeout);
 
-    return proc.exitCode();
+    return waitForExit(proc, timeout);
 }
 
 int TiBackupLib::runCommandwithReturnCodePipe(const QString &cmd, int timeout)
@@ -463,10 +496,8 @@ int TiBackupLib::runCommandwithReturnCodePipe(const QString &cmd, int timeout)
 
     QProcess proc;
     proc.start("bash", QStringList() << "-c" << cmd, QIODevice::ReadOnly);
-    proc.waitForStarted(timeout);
-    proc.waitForFinished(timeout);
 
-    return proc.exitCode();
+    return waitForExit(proc, timeout);
 }
 
 int TiBackupLib::runScriptAsUser(const QString &scriptPath, const QString &username,
@@ -527,19 +558,18 @@ int TiBackupLib::runScriptAsUser(const QString &scriptPath, const QString &usern
     });
 
     proc.start(scriptPath, QStringList(), QIODevice::ReadOnly);
-    proc.waitForStarted(timeout);
-    proc.waitForFinished(timeout);
+    const int rc = waitForExit(proc, timeout);
 
     if(output != nullptr)
         *output = QString::fromUtf8(proc.readAll());
 
-    if(proc.error() != QProcess::UnknownError || proc.exitCode() != 0)
+    if(rc != 0)
         qWarning() << "TiBackupLib::runScriptAsUser() ->" << scriptPath << "as" << username
                    << "uid" << uid << "gid" << gid
-                   << "exitCode" << proc.exitCode() << "exitStatus" << proc.exitStatus()
+                   << "exitCode" << rc << "exitStatus" << proc.exitStatus()
                    << "procError" << proc.error() << proc.errorString();
 
-    return proc.exitCode();
+    return rc;
 }
 
 QString TiBackupLib::confineToScriptsDir(const QString &pathOrName)
