@@ -85,6 +85,13 @@ target_link_libraries(your_target PRIVATE tiBackupLib::tiBackupLib)
 > `tiBackup` daemon build falls back to building `tiBackupLib` from this source tree
 > automatically, so no install step is required for local development.
 
+## Releasing
+
+The version is maintained in **one place**: the top entry of `debian/changelog`
+(e.g. `dch -v 0.9.4`). CMake, `config.h` and the `tibackuplib-dev` package
+follow from it. `SOVERSION` in `CMakeLists.txt` is separate and only changes when the ABI
+breaks.
+
 ## License
 
 Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`).

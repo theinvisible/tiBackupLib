@@ -22,7 +22,6 @@ stages:
     - echo "  * Dev build from master"                                                   >> ./debian/changelog
     - echo ""                                                                            >> ./debian/changelog
     - echo " -- Rene Hadler <rene@hadler.me>  ${CI_T_DATE}"                              >> ./debian/changelog
-    - sed -i 's/\*version =.*/\*version = "99.9.'"${CI_PIPELINE_ID}"'-dev";/' ./config.h
 
 # Stage "ubuntu"
 build-ubuntu-2404-64-dev:

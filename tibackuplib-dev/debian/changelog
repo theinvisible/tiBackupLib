@@ -1,3 +1,10 @@
+tibackuplib-dev (0.9.3) unstable; urgency=low
+
+  * The package version is now taken from the tibackuplib changelog (see
+    debian/rules), so no further entries are needed here for a release.
+
+ -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 18:00:00 +0100
+
 tibackuplib-dev (0.9.2) unstable; urgency=low
 
   * Ship headers + CMake package config for tibackuplib 0.9.2. Catches the -dev

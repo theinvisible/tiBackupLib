@@ -21,9 +21,9 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 
 */
 
-// NOTE: this file is generated from config.h.in by CMake. The single source of
-// truth for the version is the project(... VERSION ...) line in CMakeLists.txt;
-// do not edit the generated config.h directly.
+// NOTE: this file is generated from config.h.in, by CMake or by
+// tibackuplib-dev/debian/rules. The single source of truth for the version is the top
+// entry of debian/changelog; do not edit the generated config.h directly.
 
 #ifndef CONFIG_H
 #define CONFIG_H

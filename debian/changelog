@@ -1,3 +1,13 @@
+tibackuplib (0.9.3) unstable; urgency=low
+
+  * Version bump in lockstep with tibackup 0.9.3 (web UI split off into an
+    unprivileged process); no functional changes in the library.
+  * The version is maintained only in this changelog; CMake, config.h and the
+    tibackuplib-dev package derive from it. The soname no longer follows the
+    release version.
+
+ -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 18:00:00 +0100
+
 tibackuplib (0.9.2) unstable; urgency=low
 
   * tiBackupMailer now supports TLS: STARTTLS and implicit SSL on a configurable

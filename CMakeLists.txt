@@ -1,9 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
 
-# Single source of truth for the version of both tiBackupLib and the tiBackup
-# server: the server reads it at runtime through the generated config.h
-# (tibackup_config::version), so the version is maintained only on this line.
-project(tiBackupLib VERSION 0.9.2 LANGUAGES CXX)
+# Single source of truth for the version is the top entry of debian/changelog, which
+# Debian requires anyway. This file, the generated config.h
+# (tibackup_config::version) and the tibackuplib-dev package all derive from it.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/debian/changelog" _version REGEX "^[a-z0-9.+-]+ \\([0-9]")
+if(NOT _version MATCHES "^[a-z0-9.+-]+ \\(([0-9]+(\\.[0-9]+)*)")
+    message(FATAL_ERROR "No version found in debian/changelog")
+endif()
+project(tiBackupLib VERSION ${CMAKE_MATCH_1} LANGUAGES CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS debian/changelog)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,14 +69,15 @@ target_include_directories(tiBackupLib PUBLIC
     $<INSTALL_INTERFACE:include/tibackuplib>
 )
 
-# Give the shared object a real soname (libtiBackupLib.so.<major> ->
+# Give the shared object a real soname (libtiBackupLib.so.<SOVERSION> ->
 # libtiBackupLib.so.<version>), so ABI breaks become loader-visible instead of
-# silently rebinding against an unversioned .so. SOVERSION is the major only, so
-# compatible releases keep the same soname; the Debian package (debian/rules
-# ships libtiBackupLib.so*) picks up the symlinks automatically.
+# silently rebinding against an unversioned .so. SOVERSION is the ABI, not the release:
+# raise it only for an incompatible change. It must not follow the version, because CI
+# dev builds are numbered 99.9.x. The Debian package (debian/rules ships
+# libtiBackupLib.so*) picks up the symlinks automatically.
 set_target_properties(tiBackupLib PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}
+    SOVERSION 0
 )
 
 # Lets consumers link tiBackupLib::tiBackupLib uniformly, whether they pull the
