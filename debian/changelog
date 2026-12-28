@@ -19,6 +19,9 @@ tibackuplib (0.9.4) unstable; urgency=medium
     backups are still waiting for the drive.
   * A backup checks before every step that the drive is still mounted and never writes
     to the directory below it.
+  * Partitions are found by their real number. Those behind a gap in the numbering and
+    logical ones (e.g. sda5) could be missing, jobs for them failed as "not attached".
+    For disks like loop1 or nvme0n1 the wrong device name was tried first.
   * PBS: a failed download is no longer reported as "PBS-Backup is okay"; the guest
     configuration is picked by name, so guests with firewall rules get an archive
     with qemu-server.conf instead of fw.conf, and the rules are included; container
