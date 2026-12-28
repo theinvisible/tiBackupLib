@@ -34,6 +34,7 @@ class tiBackupJobWorker : public QObject
 public:
     explicit tiBackupJobWorker(QObject *parent = nullptr);
     void setJobName(const QString &name);
+    void setContext(const tiBackupRunContext &ctx) { context = ctx; }
 
 signals:
     // ok == false means the backup did not run or is incomplete.
@@ -47,6 +48,7 @@ public slots:
 
 private:
     QString jobname;
+    tiBackupRunContext context;
 
 };
 

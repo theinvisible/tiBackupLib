@@ -62,7 +62,7 @@ void tiBackupJobWorker::process()
         return;
     }
 
-    const tiBackupResult result = job->runBackup();
+    const tiBackupResult result = job->runBackup(context);
 
     emit finishedWithResult(result);
     emit finished(result != tiBackupResult::Failed);

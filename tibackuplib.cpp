@@ -422,6 +422,20 @@ QString TiBackupLib::getMountDir(DeviceDiskPartition *dev)
     return getMountDir(dev_path);
 }
 
+bool TiBackupLib::isMountedAt(DeviceDiskPartition *dev, const QString &dir)
+{
+    const QByteArray src = getMountPathSrc(dev).toUtf8();
+    const QByteArray target = QFile::encodeName(dir);
+    bool found = false;
+    if(FILE *mtab = setmntent("/etc/mtab", "r"))
+    {
+        while(const struct mntent *m = getmntent(mtab))
+            found = found || (src == m->mnt_fsname && target == m->mnt_dir);
+        endmntent(mtab);
+    }
+    return found;
+}
+
 QString TiBackupLib::getMountPathSrc(DeviceDiskPartition *dev)
 {
     QString dev_path;
@@ -621,6 +635,21 @@ QString TiBackupLib::convertGeneric2Path(const QString &path, const QString &mou
     QString str = path;
     str.replace(tibackup_config::var_partbackup_dir, mountdir);
     return str;
+}
+
+QString TiBackupLib::diskOfPartition(const QString &uuid)
+{
+    if(uuid.isEmpty() || uuid.contains(QLatin1Char('/')))
+        return QString();
+    const QString dev = QFileInfo("/dev/disk/by-uuid/" + uuid).canonicalFilePath();
+    if(dev.isEmpty())
+        return QString();
+    // .../block/sda/sda1; a file system without a partition table is a disk of its own.
+    const QString sys = QFileInfo("/sys/class/block/" + QFileInfo(dev).fileName()).canonicalFilePath();
+    if(sys.isEmpty())
+        return QString();
+    return QFileInfo::exists(sys + "/partition") ? QFileInfo(QFileInfo(sys).path()).fileName()
+                                                 : QFileInfo(sys).fileName();
 }
 
 DeviceDiskPartition TiBackupLib::getPartitionByUUID(const QString &uuid)

@@ -31,6 +31,8 @@ qt_add_library(tiBackupLib SHARED
     tibackuplib.h
     backupmanager.cpp
     backupmanager.h
+    backupqueue.cpp
+    backupqueue.h
     pbsclient.cpp
     pbsclient.h
     sshclient.cpp

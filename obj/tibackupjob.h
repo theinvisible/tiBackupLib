@@ -28,6 +28,9 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <QHash>
 #include <QMultiHash>
 #include <QDataStream>
+#include <QStringList>
+
+#include <functional>
 
 #include "devicedisk.h"
 #include "backupmanager.h"
@@ -54,6 +57,15 @@ enum class tiBackupResult {
                 // failed, the drive could not be unmounted, files vanished during the
                 // run, a guest has no backups, the mail could not be sent
     Failed      // the backup did not run or is incomplete
+};
+
+// What a run needs to know about its surroundings (see BackupQueue).
+struct tiBackupRunContext
+{
+    // Names of the jobs that are waiting for the same drive; called from the backup thread.
+    std::function<QStringList()> waitingJobs;
+    // This job had to wait, so its drive was attached when it was requested.
+    bool waited = false;
 };
 
 class tiBackupJobLog
@@ -128,10 +140,13 @@ public:
     // Run the backup and report how it went.
     tiBackupResult runBackup();
     tiBackupResult runBackup(DeviceDiskPartition *part);
+    tiBackupResult runBackup(const tiBackupRunContext &context);
+    tiBackupResult runBackup(DeviceDiskPartition *part, const tiBackupRunContext &context);
 
     // Same, false only for tiBackupResult::Failed.
     bool startBackup();
     void startBackupThread(backupManager *manager);
+    void startBackupThread(backupManager *manager, const tiBackupRunContext &context);
     bool startBackup(DeviceDiskPartition *part);
 
     // Folder checks, applied when a job is saved and again when it runs. rsync must not

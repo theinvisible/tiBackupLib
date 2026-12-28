@@ -95,6 +95,14 @@ public:
     static QString convertPath2Generic(const QString &path, const QString &mountdir);
     static QString convertGeneric2Path(const QString &path, const QString &mountdir);
 
+    // True if the partition is mounted at exactly this directory. (It may be mounted
+    // elsewhere as well, e.g. by the desktop.)
+    bool isMountedAt(DeviceDiskPartition *dev, const QString &dir);
+
+    // Kernel name of the disk that holds a partition, e.g. "sda"; empty if it is not
+    // attached. Asks udev and sysfs only: does not read, and so does not wake, any disk.
+    static QString diskOfPartition(const QString &uuid);
+
     static DeviceDiskPartition getPartitionByUUID(const QString &uuid);
     static tiBackupInitSystem getSystemInitModel();
 };

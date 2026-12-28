@@ -115,6 +115,24 @@ bool safeFileName(const QString &s)
     return re.match(s).hasMatch();
 }
 
+// The log of one run, as shown in the web UI.
+struct DetailLog
+{
+    explicit DetailLog(const tiBackupJob &job)
+    {
+        const QString now = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm");
+        file.setFileName(QString("%1/%2__%3.log").arg(tiConfMain().getLogsDetailDir(), now, job.name));
+        if(!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Unbuffered))
+            qWarning() << "Backupjob" << job.name << ": cannot write" << file.fileName() << file.errorString();
+        stream.setDevice(&file);
+        stream << QString("Starting backup for %1 at %2 on %3 (%4)").arg(job.name, now, job.device, job.partition_uuid) << "\n";
+        stream.flush();
+    }
+
+    QFile       file;
+    QTextStream stream;
+};
+
 // Makes sure that the data has really arrived on the drive. rsync is done as soon as the
 // kernel has taken the data; writing it out can take minutes more, and neither rsync nor
 // umount report it if that fails, e.g. because the drive was pulled out in the meantime.
@@ -127,7 +145,7 @@ public:
     explicit DriveSync(const QString &mountDir)
         : m_fd(::open(QFile::encodeName(mountDir).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)),
           m_errno(m_fd < 0 ? errno : 0) {}
-    ~DriveSync() { if(m_fd >= 0) ::close(m_fd); }
+    ~DriveSync() { release(); }
     DriveSync(const DriveSync &) = delete;
     DriveSync &operator=(const DriveSync &) = delete;
 
@@ -138,14 +156,21 @@ public:
             run.note(QStringLiteral("Writing buffered data to the drive"));
             if(::syncfs(m_fd) != 0)
                 m_errno = errno;
-            ::close(m_fd);
-            m_fd = -1;
         }
+        release();
         if(m_errno != 0)
             run.problem(tiBackupResult::Failed,
                         QString("The data could NOT be written to the drive completely (%1). Was it detached too early?")
                             .arg(QString::fromLocal8Bit(std::strerror(m_errno))));
         m_errno = 0;
+    }
+
+    // Without writing anything: nothing more is to be saved on a drive that is gone.
+    void release()
+    {
+        if(m_fd >= 0)
+            ::close(m_fd);
+        m_fd = -1;
     }
 
 private:
@@ -583,8 +608,8 @@ tiBackupJobPBSLog backupPbsGroup(BackupRun &run, pbsClient &client, const PBServ
     return log;
 }
 
-// Do PBS backup if enabled
-void runPbs(BackupRun &run, const tiBackupJob &job, const QString &deviceMountDir)
+// Do PBS backup if enabled. driveOk is asked before every guest.
+void runPbs(BackupRun &run, const tiBackupJob &job, const QString &deviceMountDir, const std::function<bool()> &driveOk)
 {
     // Check if /dev/stdout is a symlink, needed for PBS Backups
     if(!QFileInfo("/dev/stdout").isSymLink())
@@ -628,7 +653,8 @@ void runPbs(BackupRun &run, const tiBackupJob &job, const QString &deviceMountDi
 
     const QString destRoot = TiBackupLib::convertGeneric2Path(job.pbs_dest_folder, deviceMountDir);
     for(const QString &group : job.pbs_backup_ids)
-        run.pbsLogs << backupPbsGroup(run, *client, *pb, job.pbs_server_storage, group, destRoot);
+        if(driveOk())
+            run.pbsLogs << backupPbsGroup(run, *client, *pb, job.pbs_server_storage, group, destRoot);
 }
 
 // We notify the recipients now about the status. `headline` tells what happened and
@@ -768,8 +794,16 @@ bool tiBackupJob::startBackup(DeviceDiskPartition *part)
 
 tiBackupResult tiBackupJob::runBackup()
 {
-    // Neither case sends a mail: with rotating drives it is normal that a scheduled job
-    // finds its disk detached. The job still counts as failed.
+    return runBackup(tiBackupRunContext());
+}
+
+tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
+{
+    return runBackup(part, tiBackupRunContext());
+}
+
+tiBackupResult tiBackupJob::runBackup(const tiBackupRunContext &context)
+{
     if(partition_uuid.isEmpty())
     {
         qWarning() << QString("tiBackupJob::runBackup() -> Partition-UUID for Backupjob %1 is not set").arg(name);
@@ -780,17 +814,33 @@ tiBackupResult tiBackupJob::runBackup()
     if(part.name.isEmpty())
     {
         qWarning() << QString("tiBackupJob::runBackup() -> Disk for BackupJob %1 is not attached, aborting").arg(name);
+        // Usually no mail: with rotating drives it is normal that a scheduled job finds
+        // its disk detached. But if this one was waiting for its turn, the drive was there
+        // and has been pulled out too early.
+        if(context.waited)
+        {
+            DetailLog detailLog(*this);
+            BackupRun run(detailLog.stream);
+            run.problem(tiBackupResult::Failed, QStringLiteral("The drive was detached while this backup was waiting for its turn"));
+            sendNotification(run, *this, QString("Backupjob <%1> was NOT executed: drive %2 was detached too early.").arg(name, device));
+        }
         return tiBackupResult::Failed;
     }
 
-    return runBackup(&part);
+    return runBackup(&part, context);
 }
 
 void tiBackupJob::startBackupThread(backupManager *manager)
 {
+    startBackupThread(manager, tiBackupRunContext());
+}
+
+void tiBackupJob::startBackupThread(backupManager *manager, const tiBackupRunContext &context)
+{
     QThread* thread = new QThread;
     tiBackupJobWorker* worker = new tiBackupJobWorker();
     worker->setJobName(name);
+    worker->setContext(context);
     worker->moveToThread(thread);
     QObject::connect(thread, &QThread::started, worker, &tiBackupJobWorker::process);
     // Carry the backup outcome to the manager so it can record it. manager lives on the
@@ -803,7 +853,7 @@ void tiBackupJob::startBackupThread(backupManager *manager)
     thread->start();
 }
 
-tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
+tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part, const tiBackupRunContext &context)
 {
     TiBackupLib lib;
     tiConfMain main_settings;
@@ -814,14 +864,10 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
     if(scriptUser.isEmpty())
         scriptUser = QString(tibackup_config::script_run_user);
 
-    const QDateTime currentDate = QDateTime::currentDateTime();
-    QFile tibackupDetailLog(QString("%1/%2__%3.log").arg(main_settings.getLogsDetailDir(), currentDate.toString("yyyy-MM-dd_HH-mm"), name));
-    if(!tibackupDetailLog.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Unbuffered))
-        qWarning() << "Backupjob" << name << ": cannot write" << tibackupDetailLog.fileName() << tibackupDetailLog.errorString();
-
-    QTextStream detailLog(&tibackupDetailLog);
-    BackupRun run(detailLog);
-    run.note(QString("Starting backup for %1 at %2 on %3 (%4)").arg(name, currentDate.toString("yyyy-MM-dd_HH-mm"), device, partition_uuid));
+    DetailLog detailLog(*this);
+    BackupRun run(detailLog.stream);
+    if(context.waited)
+        run.note(QStringLiteral("Another backup was using the drive, this one had to wait for its turn"));
 
     if(delete_add_file_on_dest)
         run.note(QStringLiteral("Feature: Additional files will be deleted"));
@@ -831,11 +877,11 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
     const bool wasMounted = lib.isMounted(part);
     if(!wasMounted)
         lib.mountPartition(part, this);
-    // Ask the system instead of relying on mountPartition()'s return value: when another
-    // job mounts the same drive at the same moment, ours may fail although the drive is
-    // mounted. An empty directory must never get past this point, it would turn
-    // "%MNTBACKUPDIR%/x" into "/x" on the system disk.
-    const QString deviceMountDir = lib.getMountDir(part);
+    // Ask the system instead of relying on mountPartition()'s return value: somebody else
+    // (e.g. the desktop) may have mounted the drive at the same moment, so ours failed
+    // although it is mounted. An empty directory must never get past this point, it would
+    // turn "%MNTBACKUPDIR%/x" into "/x" on the system disk.
+    QString deviceMountDir = lib.getMountDir(part);
     if(deviceMountDir.isEmpty())
     {
         run.problem(tiBackupResult::Failed, QStringLiteral("Device could not be mounted or unlocked, aborting"));
@@ -847,7 +893,25 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
 
     runUserScript(run, scriptBeforeBackup, QStringLiteral("before"), scriptUser, deviceMountDir);
 
+    // The script may have taken long, or have mounted the drive somewhere else itself.
+    if(!lib.isMountedAt(part, deviceMountDir))
+        deviceMountDir = lib.getMountDir(part);
+
+    // Below the mount point of a drive that is gone lies the system disk. So never write
+    // there without checking: the drive may be pulled out or unmounted at any time. (An
+    // ordinary umount fails as long as driveSync holds the drive, a lazy one does not.)
     DriveSync driveSync(deviceMountDir);
+    bool driveLost = false;
+    const std::function<bool()> driveOk = [&] {
+        if(!driveLost && (deviceMountDir.isEmpty() || !lib.isMountedAt(part, deviceMountDir)))
+        {
+            driveLost = true;
+            run.problem(tiBackupResult::Failed,
+                        QStringLiteral("The drive was unmounted or detached during the backup, skipping the remaining steps"));
+        }
+        return !driveLost;
+    };
+    driveOk();
 
     // We get now the folders to backup
     for(auto it = backupdirs.cbegin(); it != backupdirs.cend(); ++it)
@@ -857,8 +921,9 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
             run.problem(tiBackupResult::Failed, QString("Invalid folder pair <%1> -> <%2>, skipping").arg(it.key(), it.value()));
             continue;
         }
-        runRsync(run, *this, QStringLiteral("RSYNC Backup"), it.key(),
-                 TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), QStringList());
+        if(driveOk())
+            runRsync(run, *this, QStringLiteral("RSYNC Backup"), it.key(),
+                     TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), QStringList());
     }
 
     // Do SSH source backups if enabled (rsync pull from remote Linux servers).
@@ -911,17 +976,21 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
                     run.problem(tiBackupResult::Failed, QString("Invalid folder pair <%1> -> <%2>, skipping").arg(it.key(), it.value()));
                     continue;
                 }
-                runRsync(run, *this, QStringLiteral("SSH RSYNC Backup"), sshClient::rsyncRemote(*srv, it.key()),
-                         TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), transport);
+                if(driveOk())
+                    runRsync(run, *this, QStringLiteral("SSH RSYNC Backup"), sshClient::rsyncRemote(*srv, it.key()),
+                             TiBackupLib::convertGeneric2Path(it.value(), deviceMountDir), transport);
             }
         }
     }
 
     if(pbs)
-        runPbs(run, *this, deviceMountDir);
+        runPbs(run, *this, deviceMountDir, driveOk);
 
     // Before the script: that may want to unmount the drive or copy from it.
-    driveSync.finish(run);
+    driveOk();
+    if(!driveLost)
+        driveSync.finish(run);
+    driveSync.release();
 
     runUserScript(run, scriptAfterBackup, QStringLiteral("after"), scriptUser, deviceMountDir);
 
@@ -933,8 +1002,24 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
     // wrongly leave the drive mounted.
     // Done BEFORE the notification: the mail tells the user whether the drive can be
     // detached, and only now do we know.
+    const auto freeToDetach = [&] {
+        const QStringList waiting = context.waitingJobs ? context.waitingJobs() : QStringList();
+        return waiting.isEmpty()
+            ? QString("You can now detach drive %1.").arg(device)
+            : QString("Do NOT detach drive %1 yet, other backups are waiting for it: %2.").arg(device, waiting.join(", "));
+    };
     QString driveState;
-    if(!umount_after_backup)
+    if(!lib.isMounted(part))
+    {
+        // Gone, or a script has unmounted it. Do not leave the LUKS mapping behind, the
+        // drive could not be unlocked again with it.
+        if(part->type == "crypto_LUKS" && QFileInfo::exists(lib.getMountPathSrc(part)))
+            lib.runCommandwithReturnCode(QStringLiteral("cryptsetup"),
+                                         QStringList() << "close" << QFileInfo(lib.getMountPathSrc(part)).fileName());
+        driveState = driveLost ? QString("Drive %1 was unmounted or detached during the backup.").arg(device)
+                               : freeToDetach();
+    }
+    else if(!umount_after_backup)
     {
         run.note(QString("Note: 'unmount after backup' is disabled for this job; leaving the "
                          "target mounted on %1.").arg(deviceMountDir));
@@ -942,7 +1027,7 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
     }
     else if(lib.umountPartition(part))
     {
-        driveState = QString("You can now detach drive %1.").arg(device);
+        driveState = freeToDetach();
     }
     else
     {

@@ -12,6 +12,13 @@ tibackuplib (0.9.4) unstable; urgency=medium
   * A job is only successful once the data has really been written to the drive. If
     the drive was pulled out after rsync had finished but before the buffered data was
     written, the job used to report success although nothing had arrived.
+  * Only one backup at a time per drive (new: BackupQueue, status "waiting",
+    backupManager::cancelWaiting()). With several jobs for one drive the first to finish
+    unmounted it while others were running; those went on writing to the empty mount
+    point, i.e. to the system disk, and reported success. Mails say so when other
+    backups are still waiting for the drive.
+  * A backup checks before every step that the drive is still mounted and never writes
+    to the directory below it.
   * PBS: a failed download is no longer reported as "PBS-Backup is okay"; the guest
     configuration is picked by name, so guests with firewall rules get an archive
     with qemu-server.conf instead of fw.conf, and the rules are included; container
