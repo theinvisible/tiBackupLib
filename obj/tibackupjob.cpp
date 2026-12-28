@@ -39,7 +39,12 @@ Copyright (C) 2014 Rene Hadler, rene@hadler.me, https://hadler.me
 #include <QThread>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <memory>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "tibackupmailer.h"
 
@@ -109,6 +114,44 @@ bool safeFileName(const QString &s)
     static const QRegularExpression re(QStringLiteral("\\A[A-Za-z0-9_][A-Za-z0-9._-]*\\z"));
     return re.match(s).hasMatch();
 }
+
+// Makes sure that the data has really arrived on the drive. rsync is done as soon as the
+// kernel has taken the data; writing it out can take minutes more, and neither rsync nor
+// umount report it if that fails, e.g. because the drive was pulled out in the meantime.
+// syncfs() does (Linux 5.8 and later), but only errors since the descriptor was opened:
+// create this BEFORE writing, and call finish() before unmounting, as an open descriptor
+// keeps the drive busy.
+class DriveSync
+{
+public:
+    explicit DriveSync(const QString &mountDir)
+        : m_fd(::open(QFile::encodeName(mountDir).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)),
+          m_errno(m_fd < 0 ? errno : 0) {}
+    ~DriveSync() { if(m_fd >= 0) ::close(m_fd); }
+    DriveSync(const DriveSync &) = delete;
+    DriveSync &operator=(const DriveSync &) = delete;
+
+    void finish(BackupRun &run)
+    {
+        if(m_fd >= 0)
+        {
+            run.note(QStringLiteral("Writing buffered data to the drive"));
+            if(::syncfs(m_fd) != 0)
+                m_errno = errno;
+            ::close(m_fd);
+            m_fd = -1;
+        }
+        if(m_errno != 0)
+            run.problem(tiBackupResult::Failed,
+                        QString("The data could NOT be written to the drive completely (%1). Was it detached too early?")
+                            .arg(QString::fromLocal8Bit(std::strerror(m_errno))));
+        m_errno = 0;
+    }
+
+private:
+    int m_fd;
+    int m_errno;
+};
 
 // Run a pre/post-backup script. The script must live INSIDE the configured scripts
 // directory (a job may not run an arbitrary file), and it runs UNPRIVILEGED as
@@ -804,6 +847,8 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
 
     runUserScript(run, scriptBeforeBackup, QStringLiteral("before"), scriptUser, deviceMountDir);
 
+    DriveSync driveSync(deviceMountDir);
+
     // We get now the folders to backup
     for(auto it = backupdirs.cbegin(); it != backupdirs.cend(); ++it)
     {
@@ -874,6 +919,9 @@ tiBackupResult tiBackupJob::runBackup(DeviceDiskPartition *part)
 
     if(pbs)
         runPbs(run, *this, deviceMountDir);
+
+    // Before the script: that may want to unmount the drive or copy from it.
+    driveSync.finish(run);
 
     runUserScript(run, scriptAfterBackup, QStringLiteral("after"), scriptUser, deviceMountDir);
 

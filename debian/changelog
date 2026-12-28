@@ -9,6 +9,9 @@ tibackuplib (0.9.4) unstable; urgency=medium
     cannot be mounted or unlocked is reported by mail as well (a detached one is
     not). Several recipients, separated by comma or semicolon, are addressed one by
     one.
+  * A job is only successful once the data has really been written to the drive. If
+    the drive was pulled out after rsync had finished but before the buffered data was
+    written, the job used to report success although nothing had arrived.
   * PBS: a failed download is no longer reported as "PBS-Backup is okay"; the guest
     configuration is picked by name, so guests with firewall rules get an archive
     with qemu-server.conf instead of fw.conf, and the rules are included; container
