@@ -41,7 +41,7 @@ tibackuplib (0.9.4) unstable; urgency=medium
   * The mode of an existing log directory outside the default location is no longer
     changed to 0700 (selecting e.g. /var/log locked out all other services).
 
- -- Rene Hadler <rene@hadler.me>  Sun, 27 Dec 2026 22:00:00 +0100
+ -- Rene Hadler <rene@hadler.me>  Mon, 28 Dec 2026 09:56:49 +0100
 
 tibackuplib (0.9.3) unstable; urgency=low
 
